@@ -51,14 +51,17 @@ def accumulated_offset(node: dict[str, Any],
     Figma geometry of its own still has neighbours. Reading `relX` alone puts
     a logo at (8,0) when its box starts at (16,12), and an avatar at (0,976)
     instead of (8,988): each context-only level loses exactly its own shift.
+
+    The sum stops at the first measured ancestor, whose box is absolute
+    already. Walking past it adds a leg that the absolute box has counted,
+    which is how a 32px Circle at offset (8,8) inside a header arrived at
+    relY 931.5 and left the frame entirely.
     """
     total_x = total_y = 0.0
     seen: set[str] = set()
     cursor: dict[str, Any] | None = node
     while cursor is not None and cursor["id"] not in seen:
         seen.add(cursor["id"])
-        if "metadata-node-missing" not in (cursor.get("gaps") or []):
-            return total_x, total_y
         position = cursor.get("position") or {}
         for key, axis in (("offsetX", "x"), ("offsetY", "y")):
             value = numeric(first(position, key))
@@ -68,6 +71,12 @@ def accumulated_offset(node: dict[str, Any],
                 total_x += value or 0.0
             else:
                 total_y += value or 0.0
+        # Stop at the first ancestor that has a measurement of its own: its
+        # box is already absolute, so adding its offset on top of it counts
+        # that leg twice. Checking the current node before stepping keeps a
+        # measured node's own offset, which is the step this sum exists for.
+        if "metadata-node-missing" not in (cursor.get("gaps") or []):
+            return total_x, total_y
         cursor = by_id.get(cursor.get("parentId"))
     return total_x, total_y
 
@@ -75,19 +84,28 @@ def accumulated_offset(node: dict[str, Any],
 def geometry_of(node: dict[str, Any],
                 by_id: Optional[dict[str, dict[str, Any]]] = None,
                 ) -> tuple[dict[str, float], list[str]]:
+    """A node's box in the root frame's space, which is what the spec promises.
+
+    Every node carries the same coordinate space, absolute to the root frame,
+    so the build's subtraction of a parent box is a real conversion of one
+    space into the other. Mixing spaces is what made a sidebar header land at
+    x=-3671: the header's `relY` was its parent's absolute origin. `absX`/
+    `absY` is the scan's measured answer and is preferred whenever it exists.
+    """
     pos = node.get("position", {})
     x_value, y_value = first(pos, "relX", "x"), first(pos, "relY", "y")
-    if by_id is not None and "metadata-node-missing" in (node.get("gaps") or []):
-        # A context-only node is positioned by its class chain, so the plan
-        # needs the sum, not the last step of it.
-        x_value, y_value = accumulated_offset(node, by_id)
     # A scan that walked the tree already knows the absolute device position.
-    # It is the one value that cannot be wrong by omission: `relX` skipping a
-    # level is the bug this replaces, and `accumulated_offset` starts at zero
-    # when the node itself has no measured ancestor left to add up.
+    # It is the one value that cannot be wrong by omission: `relX` is summed
+    # from whatever levels the scan managed to measure, so a context-only chain
+    # (a Circle at offset (8,8) under a header at offset (0,923.5)) adds up legs
+    # its absolute box already contains and leaves the frame entirely.
     abs_x, abs_y = numeric(first(pos, "absX")), numeric(first(pos, "absY"))
     if abs_x is not None and abs_y is not None:
         x_value, y_value = abs_x, abs_y
+    elif by_id is not None and "metadata-node-missing" in (node.get("gaps") or []):
+        # Only without an absolute box is the offset chain the best guess left.
+        offset_x, offset_y = accumulated_offset(node, by_id)
+        x_value, y_value = offset_x, offset_y
     raw = {
         "x": x_value,
         "y": y_value,
@@ -106,8 +124,10 @@ def geometry_of(node: dict[str, Any],
     # to match the coordinate space the build spec declares; `absX`/`absY` are
     # the scan's own answer and let a reader normalise without re-walking.
     if abs_x is not None and abs_y is not None:
-        geometry["absX"] = abs_x
-        geometry["absY"] = abs_y
+        # `absX` as scanned is the scan's own answer, kept for a reader that
+        # wants to normalise without re-walking. It equals `x`/`y` here for
+        # every node, which keeps the spec in one coordinate space.
+        geometry["absX"], geometry["absY"] = geometry["x"], geometry["y"]
     return geometry, missing
 
 
@@ -145,6 +165,7 @@ def resolve_layout(nodes: list[dict[str, Any]],
     level = list(roots)
     while level:
         following: list[str] = []
+        touched_origin = False
         for ref in level:
             node = by_id[ref]
             parent = parents.get(ref)
@@ -591,7 +612,12 @@ def main(argv: list[str] | None = None) -> int:
     # receives decides which nodes own auto layout here too.
     layout_prefixes: list[str] | None = None
     if args.layout_filter:
-        layout_prefixes = json.loads(Path(args.layout_filter).read_text(encoding="utf-8"))
+        # A relative filter path sits next to the scan it belongs to, not in
+        # whatever directory the shell happens to be in.
+        filter_path = Path(args.layout_filter).expanduser()
+        if not filter_path.is_absolute():
+            filter_path = Path(args.scan).expanduser().resolve().parent / filter_path
+        layout_prefixes = json.loads(filter_path.read_text(encoding="utf-8"))
         if not isinstance(layout_prefixes, list):
             raise SystemExit("dfs_to_plan: --layout-filter must contain a JSON list")
 
@@ -686,16 +712,29 @@ def main(argv: list[str] | None = None) -> int:
             item["placement"] = "fixed"
 
     # `absolute` and `sizingH` describe a box inside a parent flow, so a node
-    # keeps them only when its own parent is the one laying children out.
-    allowed_refs = set(flow_refs) | set(layout["flexible"])
+    # keeps them only when its own parent is the one laying children out. BOTH
+    # modes own a layout: `flow` parents get one because a flow parent created
+    # them with one, `flexible` parents get one because they are built static
+    # and their own `layout` is what their children flow in. Reading `flexible`
+    # alone strips every root's layout as soon as a whole port is placed, which
+    # is the case with no layout refs at all.
+    flow_parents = set(flow_refs) | set(layout["flexible"])
     for item in emitted:
         node = by_id[item["dfsRef"]]
         kind = item["kind"]
         parent_ref = node.get("parentId")
-        parent_flows = parent_ref in allowed_refs
-        if layout_prefixes is not None and not parent_flows:
+        parent_flows = parent_ref is not None and parent_ref in flow_parents
+        # A root has no parent to point at: its own layout is what its children
+        # flow in, so the keys that describe it are its own, not its parent's —
+        # and an allowlist that strips every frame cannot take that away, or a
+        # whole placed root is left pointing at a layout the build broke off.
+        root_keeps = (parent_ref is None or layout_prefixes is None
+                      or _allowed_ref(item["dfsRef"], layout_prefixes))
+        if layout_prefixes is not None and not parent_flows and not root_keeps:
             # The build strips the parent's layout, so the keys that describe a
             # box inside a flow would point at a parent that no longer has one.
+            # A parent that owns a layout in either mode keeps this node's keys,
+            # whether that parent is itself placed or laid out.
             node = dict(node, layout={}, alignment=dict(
                 (node.get("alignment") or {}),
                 **{"mainAlign": {"value": None}, "crossAlign": {"value": None}}))
@@ -712,6 +751,12 @@ def main(argv: list[str] | None = None) -> int:
             # offset alone already says where it sits, and the flag would ask
             # for an auto layout parent that is not there.
             properties.pop("absolute", None)
+        if kind != "text" and not properties.get("layout"):
+            # Hug and fill are answered by an auto layout. Without one the box
+            # is whatever the measured geometry says, and passing the keyword
+            # through asks FigCraft for a layout that will never exist.
+            for key in ("sizingH", "sizingV", "mainAlign", "crossAlign"):
+                properties.pop(key, None)
         source_name = str(node.get("name") or "").strip()
         label = layer_name(node)
         build_node = {

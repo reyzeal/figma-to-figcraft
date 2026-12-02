@@ -180,10 +180,19 @@ def root_relative_position(spec: dict[str, Any], ref: Any,
     shift_y = float(shift.get("y", 0) or 0)
     absolute = absolute_position(spec, ref)
     if absolute is not None:
+        # Every number this module writes is a page cell measured from the root's
+        # own corner: `canonicalGeometry`/`pageX` for the build, and
+        # `relativeX = pageX - placeable_origin(parent)`, which reads this same
+        # value for the parent. Mixing the two spaces puts an 18px bell icon at
+        # `x 2637` inside a 36px badge. A placed node carries that cell in
+        # `x`/`y` already; a `flow` node carries no `x` at all (its parent lays
+        # it out), so its device corner is where the cell has to come from.
         root = root_origin(spec)
-        if root is not None:
-            return (absolute[0] - root[0] + shift_x,
-                    absolute[1] - root[1] + shift_y)
+        node = nodes.get(canonical_ref(ref or "")) or {}
+        if node.get("placement") == "flow" or root is None:
+            return (absolute[0] + shift_x, absolute[1] + shift_y)
+        return (absolute[0] - root[0] + shift_x,
+                absolute[1] - root[1] + shift_y)
     parent_relative = spec_coordinate_space(spec) == "parent-relative"
     current = canonical_ref(ref or "")
     x = y = 0.0
@@ -1392,6 +1401,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                 {"code": "asset-download-failures",
                  "message": "classifying failed assets against the emitted plan"})
 
+        # The filter is an input to the plan, not something derived from it, so
+        # it is written before the scan-to-plan step that reads it.
+        layout_refs = [value.strip() for value in args.layout_refs.split(",") if value.strip()]
+        dump(workdir / "layout-filter.json", layout_refs)
+        report["steps"].append({"step": "layout_filter", "result": {"refs": layout_refs}})
+
         record("dfs_scan", run_script(DFS_SCAN, [
             "--workdir", workdir, "--node-id", args.node_id,
             "--out", workdir / "dfs-scan.json", "--strict"]))
@@ -1429,10 +1444,6 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         record("plan_to_dict", run_script(PLAN_TO_DICT, [
             "--workdir", workdir, "--key", "dfsRef"]))
-
-        layout_refs = [value.strip() for value in args.layout_refs.split(",") if value.strip()]
-        dump(workdir / "layout-filter.json", layout_refs)
-        report["steps"].append({"step": "layout_filter", "result": {"refs": layout_refs}})
 
         with Client(client_name="figma-to-figcraft-run") as client:
             document = client.tool("inspect_document", {})

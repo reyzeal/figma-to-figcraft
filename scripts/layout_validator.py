@@ -79,11 +79,23 @@ def worse(*severities: str) -> str:
 
 
 def box_of(entry: Optional[Dict[str, Any]]) -> Optional[Dict[str, float]]:
-    """The four numbers a box needs, from a frameBox or a bare box."""
+    """The four numbers a box needs, from a frameBox or a bare box.
+
+    `frameBox` is parent-local, which is what the parent space wants. A
+    context-only node has no parent-local `x`/`y` at all (`dfs_scan.py` leaves
+    them out when the class only gave a size), so the root-space `absBox`
+    position stands in. Reading `frameBox` alone dropped 47 of 214 nodes from a
+    real port and reported the survivors with a missing offset.
+    """
     if not isinstance(entry, dict):
         return None
     box = entry.get("frameBox") if isinstance(entry.get("frameBox"), dict) else entry
     values = {key: num(box.get(key)) for key in ("x", "y", "width", "height")}
+    fallback = entry.get("absBox")
+    if isinstance(fallback, dict):
+        for key in ("x", "y"):
+            if values[key] is None:
+                values[key] = num(fallback.get(key))
     if any(value is None for value in values.values()):
         return None
     return values  # type: ignore[return-value]
@@ -302,6 +314,13 @@ def validate(metadata: Dict[str, Any], tree: Dict[str, Any],
         return {"x": box["x"] - shift["x"], "y": box["y"] - shift["y"],
                 "width": box["width"], "height": box["height"]}
 
+    # Which nodes answered with their own parent-local position. A root-space
+    # substitute is fine for the root pass and wrong for the parent pass.
+    axis_known = {ref: bool(entry.get("frameBox"))
+                  and num((entry.get("frameBox") or {}).get("x")) is not None
+                  and num((entry.get("frameBox") or {}).get("y")) is not None
+                  for ref, entry in entries.items()}
+
     pairs: List[Dict[str, Any]] = []
     unmeasured: List[str] = []
     for ref, entry in entries.items():
@@ -316,8 +335,12 @@ def validate(metadata: Dict[str, Any], tree: Dict[str, Any],
         root_expected = translated(expected, figma_root)
         root_actual = translated(actual, figma_root)
         # Parent space: both sides reduced to their origin inside the nearest
-        # measured ancestor, so a page offset cancels out twice over.
-        ancestor = nearest_measured(ref, parent_of, figma_boxes)
+        # measured ancestor, so a page offset cancels out twice over. Only a
+        # genuine parent-local `frameBox` can be asked that question; a
+        # context-only node borrowed `absBox` above and sits in root space.
+        ancestor = None
+        if axis_known.get(ref):
+            ancestor = nearest_measured(ref, parent_of, figma_boxes)
         craft_ancestor = craft_abs(ancestor) if ancestor else None
         if craft_ancestor is None:
             parent_expected = parent_actual = None

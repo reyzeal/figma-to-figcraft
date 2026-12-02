@@ -64,6 +64,34 @@ def canonical_ref(ref):
     return str(ref)[1:] if str(ref).startswith("I") else str(ref)
 
 
+def svg_ink(path):
+    """The colour an SVG actually paints with, and whether it paints a stroke.
+
+    A stroke-only icon (`<svg fill="none">` with `stroke="#3B0764"` on its
+    paths) has no fill to read from the root. FigCraft's importer still fills
+    the imported vector, with near-black, so a stroke icon arrives as a solid
+    black shape. The stroke is the ink there, and its colour is the one the file
+    states.
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    fills = [value.strip() for value in re.findall(r'\bfill="([^"]+)"', text)]
+    strokes = [value.strip() for value in re.findall(r'\bstroke="([^"]+)"', text)]
+    filled = [value for value in fills if value.lower() not in ("none", "transparent", "")]
+    stroked = [value for value in strokes if value.lower() not in ("none", "transparent", "")]
+    # A `fill` on a shape wins: half the icons in a design system mix both.
+    if filled:
+        return {"color": filled[0], "paint": "fill", "source": "shape-fill"}
+    if stroked:
+        width = re.search(r'\bstroke-width="([^"]+)"', text)
+        return {"color": stroked[0], "paint": "stroke",
+                "strokeWeight": float(width.group(1)) if width else 1.0,
+                "source": "shape-stroke"}
+    return None
+
+
 def svg_metrics(path):
     """Return SVG viewport and an estimated ink bounds from path coordinates."""
     try:
@@ -91,9 +119,53 @@ def svg_metrics(path):
     }
 
 
+def is_placement_ref(plan, ref):
+    """True for the layer an asset is painted into, not for a sized ancestor.
+
+    `asset_placer.place` walks UP from the node it was given until it finds a
+    layer id, and the scanner attaches raster assets to the JSX wrapper, so the
+    layer that actually receives the image is often an ancestor. When that
+    ancestor is centred by auto layout (an avatar wrapper with
+    `justify-center`), painting at the wrapper's own node position centres the
+    child twice and the photo lands off to the side. Only the node the asset was
+    attached to is known to be at the position the scan measured.
+    """
+    current = canonical_ref(ref)
+    seen = set()
+    while current and current not in seen:
+        seen.add(current)
+        node = plan_node(plan, current)
+        if not isinstance(node, dict):
+            return False
+        if current == canonical_ref(ref):
+            geometry = node.get("geometry") or {}
+            return bool(geometry)
+        current = node.get("parentRef")
+    return False
+
+
+def plan_node(plan, ref):
+    """One plan node, whether `nodes` came back keyed or as the raw list.
+
+    `dfs_to_plan.py` writes a list and `plan_to_dict.py --key dfsRef` keys it.
+    Placements run against both, and indexing a list as a dict is how a whole
+    asset pass died with `'list' object has no attribute 'get'`.
+    """
+    nodes = plan.get("nodes") if isinstance(plan, dict) else None
+    if isinstance(nodes, dict):
+        return nodes.get(canonical_ref(ref)) or {}
+    if isinstance(nodes, list):
+        wanted = canonical_ref(ref)
+        for item in nodes:
+            if isinstance(item, dict) and canonical_ref(
+                    item.get("dfsRef") or item.get("id") or "") == wanted:
+                return item
+    return {}
+
+
 def plan_geometry(plan, ref, layout=None):
     ref = canonical_ref(ref)
-    node = plan.get("nodes", {}).get(ref, {}) if isinstance(plan, dict) else {}
+    node = plan_node(plan, ref)
     geometry = node.get("geometry", {}) if isinstance(node, dict) else {}
     geometry = dict(geometry) if isinstance(geometry, dict) else {}
     if layout:
@@ -103,18 +175,62 @@ def plan_geometry(plan, ref, layout=None):
 
 
 def parent_id(plan, ids, ref):
-    node = plan.get("nodes", {}).get(canonical_ref(ref), {}) if isinstance(plan, dict) else {}
+    node = plan_node(plan, ref)
     parent_ref = node.get("parentRef") if isinstance(node, dict) else None
     return ids.get(parent_ref) if parent_ref else None
 
 
+def absolute_position(plan, ref):
+    """Absolute origin the scan already resolved for a node, if it has one.
+
+    `source.scan` names the scan file; it may be a raw id or a workdir-relative
+    path, so both are tried before giving up and summing the chain.
+    """
+    source = plan.get("source") or {}
+    candidates = []
+    for key in ("scanNodes", "scan"):
+        value = source.get(key)
+        if isinstance(value, dict):
+            candidates.append(value)
+        elif isinstance(value, str) and value:
+            path = Path(value)
+            if path.is_file():
+                try:
+                    loaded = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                nodes = loaded.get("nodes") if isinstance(loaded, dict) else None
+                if isinstance(nodes, list):
+                    candidates.append({str(item.get("id")): item for item in nodes
+                                       if isinstance(item, dict)})
+    for nodes in candidates:
+        position = (nodes.get(canonical_ref(ref)) or {}).get("position") or {}
+        abs_x, abs_y = position.get("absX"), position.get("absY")
+        if isinstance(abs_x, dict) and isinstance(abs_y, dict):
+            try:
+                return float(abs_x["value"]), float(abs_y["value"])
+            except (KeyError, TypeError, ValueError):
+                continue
+    return None
+
+
 def page_position(plan, ref, layout=None):
-    nodes = plan.get("nodes", {}) if isinstance(plan, dict) else {}
+    """Absolute document position of a node, not of the ancestors above it.
+
+    The scanner already stores an absolute origin for every node it resolved,
+    so summing the chain counts each ancestor twice unless the accumulation
+    stops at the first node that carries an absolute one.
+    """
     x = y = 0.0
     seen = set()
+    # The scan stores the absolute origin next to the plan's geometry; using it
+    # avoids re-deriving the chain, which carries the parent's own offset twice.
+    absolute = absolute_position(plan, ref)
+    if absolute is not None:
+        return absolute
     while ref and ref not in seen:
         seen.add(ref)
-        node = nodes.get(canonical_ref(ref), {})
+        node = plan_node(plan, ref)
         geometry = dict(node.get("geometry", {}) or {})
         if layout:
             geometry.update(layout.get("inferred", {}).get(canonical_ref(ref), {}) or {})
@@ -124,17 +240,19 @@ def page_position(plan, ref, layout=None):
     return x, y
 
 
-def substitute(value, imported, imported_child=None):
+def substitute(value, imported, imported_child=None, placed=None):
     if isinstance(value, str):
         if value == "$imported":
             return imported
         if value == "$importedChild":
             return imported_child
+        if value == "$placed":
+            return placed
         return value
     if isinstance(value, list):
-        return [substitute(item, imported, imported_child) for item in value]
+        return [substitute(item, imported, imported_child, placed) for item in value]
     if isinstance(value, dict):
-        return {key: substitute(item, imported, imported_child) for key, item in value.items()}
+        return {key: substitute(item, imported, imported_child, placed) for key, item in value.items()}
     return value
 
 
@@ -170,6 +288,124 @@ def asset_refs(asset):
     return [ref] if isinstance(ref, str) and ref else []
 
 
+def plan_properties(plan, ref):
+    """Properties of the plan node itself, else of its nearest ancestor.
+
+    The scanner attaches an asset to the sized JSX wrapper, and that wrapper
+    carries the wrapper's corners. The wrapper sits inside a frame that holds
+    the icon's own box, so the inner layer has to keep the icon's radius while
+    the outer frame takes the container's shape.
+    """
+    current = canonical_ref(ref)
+    seen = set()
+    while current and current not in seen:
+        seen.add(current)
+        node = plan_node(plan, current)
+        properties = node.get("properties") or node.get("payload") or {}
+        if properties:
+            return properties
+        current = node.get("parentRef")
+    return {}
+
+
+def plan_radius(plan, ref):
+    """Corner radius for the layer an asset becomes, as a single number.
+
+    The plan keeps `appearance.radius` in the scanner's `{"all": 8}` shape while
+    hand-written specs use a bare number, so both have to land on one value
+    before `node.set` sees them.
+    """
+    radius = plan_properties(plan, ref).get("cornerRadius")
+    if radius is None:
+        radius = (plan_properties(plan, ref).get("appearance") or {}).get("radius")
+    if isinstance(radius, dict):
+        radius = radius.get("all")
+    if isinstance(radius, bool) or not isinstance(radius, (int, float)):
+        return None
+    return radius or None
+
+
+def placeholder_radius(workdir, target):
+    """Corner radius the build gave the placeholder this asset replaces.
+
+    The raster is painted onto a new layer, so the shape has to come from the
+    layer being replaced. `build-direct-result.json` records what was created.
+    """
+    if not workdir:
+        return None
+    for name in ("build-direct-result.json", "build-result.json"):
+        path = os.path.join(str(workdir), name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            data = json.load(open(path, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for node in data.get("nodes") or []:
+            if node.get("id") != target:
+                continue
+            for source in (node, node.get("properties") or {}, node.get("node") or {}):
+                radius = source.get("cornerRadius")
+                if isinstance(radius, (int, float)) and not isinstance(radius, bool):
+                    return radius
+            break
+        # The build records the id it created, never the shape it gave it, so a
+        # rounded placeholder reads as `cornerRadius: None` and the image lands
+        # square. Ask the spec the build came from.
+        return radius_from_spec(workdir, target)
+    return radius_from_spec(workdir, target)
+
+
+def radius_from_spec(workdir, target):
+    """Radius the build spec gave the layer this placeholder became.
+
+    The build records the created ids but not their properties, so the shape has
+    to come from the spec. Without this a mapped document looks flat: every
+    placeholder reports `cornerRadius: None` and the image lands square.
+    """
+    if not workdir:
+        return None
+    for name in ("build-spec.json", "build-spec-original.json"):
+        spec_path = os.path.join(str(workdir), name)
+        if not os.path.isfile(spec_path):
+            continue
+        try:
+            spec = json.load(open(spec_path, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for node in spec.get("nodes") or []:
+            created = (node.get("ids") or {}).get("figcraft") if isinstance(
+                node.get("ids"), dict) else node.get("figcraftId")
+            if created is not None and str(created) != str(target):
+                continue
+            radius = (node.get("properties") or {}).get("cornerRadius")
+            if isinstance(radius, (int, float)) and not isinstance(radius, bool):
+                return radius
+    return None
+
+
+def ink_steps(path, metrics):
+    """Repaint the imported vectors with the ink the SVG asked for.
+
+    `file.import` fills every imported vector, so a stroke-only icon lands as a
+    solid near-black shape and a hollow one becomes a black blob. The file says
+    which colour is its ink; this puts it back, once per imported vector.
+    """
+    ink = svg_ink(path)
+    if not ink:
+        return []
+    color = ink["color"]
+    if ink["paint"] == "stroke":
+        return [{"command": "node.set", "params": {"id": "$importedChild",
+                                                   "fills": [],
+                                                   "strokes": [{"type": "solid",
+                                                                "color": color}],
+                                                   "strokeWeight": ink["strokeWeight"]}}]
+    return [{"command": "node.set", "params": {"id": "$importedChild",
+                                               "fills": [{"type": "solid",
+                                                          "color": color}]}}]
+
+
 def build_commands(workdir, plan, ids, assets, mode, layout=None,
                    layout_prefixes=None):
     """Return placement commands and every asset that cannot be placed."""
@@ -202,6 +438,10 @@ def build_commands(workdir, plan, ids, assets, mode, layout=None,
             if not parent:
                 skipped.append({"asset": name, "reason": f"no parent id for {ref}"})
                 continue
+            radius = plan_radius(plan, ref)
+            if radius is None:
+                radius = placeholder_radius(workdir, target)
+            geometry = geometry if is_placement_ref(plan, ref) else {}
             if media == "image/svg+xml" or path.lower().endswith(".svg"):
                 page_x, page_y = page_position(plan, ref, layout)
                 in_layout = bool(layout_prefixes and any(
@@ -222,15 +462,25 @@ def build_commands(workdir, plan, ids, assets, mode, layout=None,
                     node_index = indices[0] if indices else None
                 if isinstance(node_index, int):
                     reparent_params["index"] = node_index
+                # The wrapper keeps the frame's shape, not the icon's: a
+                # `rounded-full` avatar wrapper holding a glyph must stay round
+                # while the glyph keeps its own corner radius. It has to run
+                # before the placeholder is deleted, so it targets the
+                # placeholder that is still there.
+                wrapper_steps = []
+                if isinstance(radius, (int, float)) and radius:
+                    wrapper_steps.append({"command": "node.set", "params": {
+                        "id": target, "cornerRadius": radius, "clip": False}})
                 args = {
                     "placeholder": target,
                     "svgMetrics": metrics,
                     "steps": [
+                        *wrapper_steps,
                         {"command": "file.import",
                          "params": {"path": os.path.abspath(path),
                                      "x": page_x, "y": page_y}},
-                        {"command": "node.set",
-                         "params": {"id": "$imported", "clip": False}},
+                        {"command": "node.set", "params": {
+                            "id": "$imported", "clip": False}},
                         {"command": "node.reparent",
                          "params": reparent_params},
                         {"command": "node.set", "params": {
@@ -240,15 +490,36 @@ def build_commands(workdir, plan, ids, assets, mode, layout=None,
                             "height": relative.get("height"),
                         }},
                         {"command": "node.set", "params": relative},
+                        *ink_steps(path, metrics),
                         {"command": "edit.delete",
                          "params": {"ids": [target]}},
                     ],
                 }
                 commands.append((f"{name}:{ref}", "sequence", args))
             elif media.startswith("image/"):
-                params = {"command": "image.place", "params": {"path": path, "target": target,
-                                                                "mode": mode}}
-                commands.append((f"{name}:{ref}", PLACE_TOOL, params))
+                # Do not paint the target: the placeholder is a vector with no
+                # path, so an image fill on it paints nothing and the layer
+                # exports blank. Place a real image layer the way the SVG flow
+                # does, then drop the placeholder.
+                page_x, page_y = page_position(plan, ref, layout)
+                place = {"path": os.path.abspath(path), "parent": parent,
+                         "x": page_x, "y": page_y, "name": name}
+                for key in ("width", "height"):
+                    if key in geometry:
+                        place[key] = geometry[key]
+                steps = [{"command": "image.place", "params": place}]
+                # A circle avatar is a rounded vector placeholder; the placed
+                # image layer has to carry the same radius or it paints a
+                # square photo over the round hole.
+                if isinstance(radius, (int, float)) and radius:
+                    steps.append({"command": "node.set", "params": {
+                        "id": "$placed", "cornerRadius": radius}})
+                steps.append({"command": "edit.delete", "params": {"ids": [target]}})
+                args = {
+                    "placeholder": target,
+                    "steps": steps,
+                }
+                commands.append((f"{name}:{ref}", "sequence", args))
             else:
                 skipped.append({"asset": name, "reason": f"unsupported media {media or 'unknown'}"})
     return commands, skipped

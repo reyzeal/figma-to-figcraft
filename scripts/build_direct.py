@@ -25,6 +25,7 @@ except ImportError as exc:  # pragma: no cover - environment guard
     raise SystemExit(f"cannot import mcp_client from {SCRIPTS}: {exc}")
 
 CREATE_TOOL = "create_node"
+REQUEST_TOOL = "run_command"
 NUMBER = re.compile(r"^-?\d+(?:\.\d+)?")
 LAYOUT_KEYS = {
     "layout", "gap", "crossGap", "rowGap", "columnGap",
@@ -79,11 +80,9 @@ def normalize_props(node: dict[str, Any], layout_prefixes: list[str] | None = No
         if "textAutoResize" in props:
             raw_resize = str(props["textAutoResize"]).lower()
             props["textAutoResize"] = AUTORESIZE_ALIASES.get(raw_resize, props["textAutoResize"])
-        elif props.get("sizingH") == "hug" and props.get("sizingV") == "hug":
-            props["textAutoResize"] = "widthAndHeight"
-        elif props.get("sizingV") == "hug" and props.get("sizingH") in ("fixed", "fill"):
-            props["textAutoResize"] = "height"
-        elif "sizingH" in props or "sizingV" in props:
+        if props.get("textAutoResize") == "widthAndHeight":
+            # Figma's width is the measured advance width of the run; a box that
+            # may shrink re-wraps copy the source displays on one line.
             props["textAutoResize"] = "none"
     if layout_prefixes is not None:
         def allowed(value: str) -> bool:
@@ -119,22 +118,52 @@ def normalize_props(node: dict[str, Any], layout_prefixes: list[str] | None = No
     return {"props": {k: v for k, v in props.items() if v is not None}, "text": text}
 
 
+def call_order(nodes: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """The spec in the only order that can be built: every parent first.
+
+    `create_node` needs its parent's FigCraft id, so a node whose spec order
+    puts it before its parent has no parent to be created into. The relative
+    x/y is then computed against a box that does not exist yet, which is what
+    puts a child somewhere other than where its parent is.
+    """
+    by_rank = sorted(nodes.values(), key=lambda item: (int(item.get("dfsIndex", 0)),
+                                                       int(item.get("depth") or 0),
+                                                       item["figmaRef"]))
+    ordered: list[dict[str, Any]] = []
+    placed: set[str] = set()
+    pending = list(by_rank)
+    while pending:
+        ready = [node for node in pending
+                 if node.get("parentRef") in (None, "")
+                 or node.get("parentRef") in placed]
+        if not ready:
+            blocked = ", ".join(f"{node['figmaRef']}->{node.get('parentRef')}"
+                                for node in pending[:5])
+            raise ValueError(f"spec is not a tree: no creatable parent for {blocked}")
+        for node in ready:
+            ordered.append(node)
+            placed.add(node["figmaRef"])
+        pending = [node for node in pending if node not in ready]
+    return ordered
+
+
 def make_calls(spec: dict[str, Any], root_id: str | None, document: str | None,
                layout_prefixes: list[str] | None = None) -> list[dict[str, Any]]:
     nodes = {item["figmaRef"]: item for item in spec.get("nodes", [])}
-    ordered = sorted(nodes.values(), key=lambda item: (int(item.get("dfsIndex", 0)),
-                                                        int(item.get("depth") or 0),
-                                                        item["figmaRef"]))
+    ordered = call_order(nodes)
     calls: list[dict[str, Any]] = []
+    placed_ids: dict[str, Any] = {}
     for node in ordered:
+        # The parent has already been created with the id `apply_calls` will
+        # reuse for it, so this id is the real one, not a guess.
         geometry = dict(node.get("geometry", {}))
-        parent = nodes.get(node.get("parentRef"))
-        parent_geometry = parent.get("geometry", {}) if parent else {}
+        parent_geometry = placed_ids.get(node.get("parentRef"), {})
         for axis in ("x", "y"):
             value = geometry.get(axis)
             parent_value = parent_geometry.get(axis)
             if isinstance(value, (int, float)) and isinstance(parent_value, (int, float)):
                 geometry[axis] = value - parent_value
+        placed_ids[node["figmaRef"]] = dict(node.get("geometry", {}))
         normalized = normalize_props(node, layout_prefixes)
         call: dict[str, Any] = {
             "type": node["type"],
@@ -175,9 +204,38 @@ def created_id(result: Any) -> Any:
     return None
 
 
+def needs_empty_fills(args: dict[str, Any]) -> bool:
+    """True when the spec asked for no fill at all on a container.
+
+    Only frame-like types get an implicit white fill from `create_node`; text
+    and vectors are left alone because their fill is their ink.
+    """
+    if args.get("type") not in ("frame", "component", "section", "slice"):
+        return False
+    props = args.get("props") or {}
+    # The spec may omit `fills` entirely rather than send an empty list; both
+    # mean "Figma paints nothing here", and `create_node` would add white.
+    return not props.get("fills")
+
+
 def clean_call(call: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in call.items()
             if not key.startswith("_") and value is not None}
+
+
+def degenerate_axis(args: dict[str, Any]) -> bool:
+    """True for a line that is flat on exactly one axis and long on the other.
+
+    A separator is drawn as a line: zero across, a few pixels long. Only that
+    shape loses a dimension on `create_node`; a zero-size frame is a real
+    placeholder and is left alone.
+    """
+    if args.get("type") != "line":
+        return False
+    width, height = args.get("width"), args.get("height")
+    if not isinstance(width, (int, float)) or not isinstance(height, (int, float)):
+        return False
+    return (width == 0) != (height == 0)
 
 
 def apply_calls(calls: list[dict[str, Any]], ids: dict[str, Any], opts: argparse.Namespace) -> list[str]:
@@ -200,7 +258,87 @@ def apply_calls(calls: list[dict[str, Any]], ids: dict[str, Any], opts: argparse
                 errors.append(f"{call['_figmaRef']}: create_node returned no id")
                 continue
             ids[call["_figmaRef"]] = new_id
+            errors.extend(enforce_box(client, args, new_id, call["_figmaRef"]))
+            if degenerate_axis(args):
+                # `create_node` drops one dimension of a line whose other is
+                # zero: a vertical 0x17 separator arrives 0x0 and paints nothing.
+                # `node.set` keeps it, so the box is restored right after.
+                try:
+                    client.tool("run_command", {"command": "node.set", "params": {
+                        "id": new_id, "width": args.get("width"),
+                        "height": args.get("height")}})
+                except RuntimeError as exc:
+                    errors.append(f"{call['_figmaRef']}: restore size failed: {exc}")
+            if needs_empty_fills(args):
+                # `create_node` leaves a new frame with one white solid fill.
+                # A node that Figma paints with nothing then exports as a white
+                # card, which reads as a wrong background rather than a missing
+                # one, so the fill has to be cleared explicitly.
+                try:
+                    client.tool("run_command", {"command": "node.set",
+                                                "params": {"id": new_id, "fills": []}})
+                except RuntimeError as exc:
+                    errors.append(f"{call['_figmaRef']}: clear fills failed: {exc}")
     return errors
+
+
+BOX_KEYS = ("x", "y", "width", "height")
+BOX_TOLERANCE = 0.01
+
+
+def box_to_enforce(args: dict[str, Any]) -> dict[str, Any]:
+    """The part of a call's box FigCraft is expected to keep as asked.
+
+    A hug axis is the frame adopting the size of its auto layout content, so it
+    is the one number that legitimately differs from the spec. Everything else
+    is an explicit claim and has to survive creation.
+    """
+    props = args.get("props") or {}
+    wanted = {key: args.get(key) for key in BOX_KEYS
+              if isinstance(args.get(key), (int, float))
+              and not isinstance(args.get(key), bool)}
+    for axis, key in (("sizingH", "width"), ("sizingV", "height")):
+        if props.get(axis) == "hug":
+            wanted.pop(key, None)
+    return wanted
+
+
+def enforce_box(client: Any, args: dict[str, Any], new_id: Any, ref: str) -> list[str]:
+    """Put the layer where the spec said, and prove it from the layer itself.
+
+    A frame that carries auto layout lays its children out on its own; the
+    child's x/y is then its flow position, not the one the spec asked for, so
+    an absolute slot needs the `absolute` flag to keep its transform. Reading
+    the boxes back is what turns a silent 32px offset into a reported one.
+    """
+    wanted = box_to_enforce(args)
+    fields = ["id", *BOX_KEYS]
+    drift: list[str] = []
+    for _ in range(2):
+        try:
+            payload = client.tool(REQUEST_TOOL, {"command": "node.get",
+                                                 "params": {"id": new_id, "fields": fields}})
+        except RuntimeError as exc:
+            return [f"{ref}: read back failed: {exc}"]
+        node = payload.get("node") if isinstance(payload, dict) else None
+        node = node if isinstance(node, dict) else (payload if isinstance(payload, dict) else {})
+        drift = [key for key, value in wanted.items()
+                 if isinstance(node.get(key), (int, float))
+                 and abs(float(node[key]) - float(value)) > BOX_TOLERANCE]
+        if not drift:
+            return []
+        params: dict[str, Any] = {"id": new_id}
+        params.update({key: wanted[key] for key in drift})
+        if "x" in drift or "y" in drift:
+            # The parent lays its children out on its own, so the offset only
+            # holds when the child is taken out of that flow.
+            params["absolute"] = True
+        try:
+            client.tool("run_command", {"command": "node.set", "params": params})
+        except RuntimeError as exc:
+            return [f"{ref}: placing {drift} failed: {exc}"]
+    return [f"{ref}: asked {wanted}, FigCraft kept "
+            f"{ {key: node.get(key) for key in drift} } for {drift}"]
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -15,7 +15,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 NUMERIC_FIELDS = ("x", "y", "width", "height")
 
@@ -43,11 +43,54 @@ def numeric(value: Any) -> float | int | None:
         return None
 
 
-def geometry_of(node: dict[str, Any]) -> tuple[dict[str, float], list[str]]:
+def accumulated_offset(node: dict[str, Any],
+                       by_id: dict[str, dict[str, Any]]) -> tuple[float, float]:
+    """How far a node sits from a measured ancestor, offsets of the chain summed.
+
+    `relX` is measured from the node's own parent, and a parent that has no
+    Figma geometry of its own still has neighbours. Reading `relX` alone puts
+    a logo at (8,0) when its box starts at (16,12), and an avatar at (0,976)
+    instead of (8,988): each context-only level loses exactly its own shift.
+    """
+    total_x = total_y = 0.0
+    seen: set[str] = set()
+    cursor: dict[str, Any] | None = node
+    while cursor is not None and cursor["id"] not in seen:
+        seen.add(cursor["id"])
+        if "metadata-node-missing" not in (cursor.get("gaps") or []):
+            return total_x, total_y
+        position = cursor.get("position") or {}
+        for key, axis in (("offsetX", "x"), ("offsetY", "y")):
+            value = numeric(first(position, key))
+            if value is None:
+                value = numeric(first(position, "relX" if axis == "x" else "relY"))
+            if axis == "x":
+                total_x += value or 0.0
+            else:
+                total_y += value or 0.0
+        cursor = by_id.get(cursor.get("parentId"))
+    return total_x, total_y
+
+
+def geometry_of(node: dict[str, Any],
+                by_id: Optional[dict[str, dict[str, Any]]] = None,
+                ) -> tuple[dict[str, float], list[str]]:
     pos = node.get("position", {})
+    x_value, y_value = first(pos, "relX", "x"), first(pos, "relY", "y")
+    if by_id is not None and "metadata-node-missing" in (node.get("gaps") or []):
+        # A context-only node is positioned by its class chain, so the plan
+        # needs the sum, not the last step of it.
+        x_value, y_value = accumulated_offset(node, by_id)
+    # A scan that walked the tree already knows the absolute device position.
+    # It is the one value that cannot be wrong by omission: `relX` skipping a
+    # level is the bug this replaces, and `accumulated_offset` starts at zero
+    # when the node itself has no measured ancestor left to add up.
+    abs_x, abs_y = numeric(first(pos, "absX")), numeric(first(pos, "absY"))
+    if abs_x is not None and abs_y is not None:
+        x_value, y_value = abs_x, abs_y
     raw = {
-        "x": first(pos, "relX", "x"),
-        "y": first(pos, "relY", "y"),
+        "x": x_value,
+        "y": y_value,
         "width": first(pos, "width", "size"),
         "height": first(pos, "height", "size"),
     }
@@ -59,6 +102,12 @@ def geometry_of(node: dict[str, Any]) -> tuple[dict[str, float], list[str]]:
             missing.append(key)
         else:
             geometry[key] = value
+    # Keep the device position beside the one the build will use. `x`/`y` have
+    # to match the coordinate space the build spec declares; `absX`/`absY` are
+    # the scan's own answer and let a reader normalise without re-walking.
+    if abs_x is not None and abs_y is not None:
+        geometry["absX"] = abs_x
+        geometry["absY"] = abs_y
     return geometry, missing
 
 
@@ -198,8 +247,11 @@ def resizing_properties(node: dict[str, Any], parent: dict[str, Any] | None) -> 
     if is_text:
         if first_value(layout, "truncate") is True:
             props["textAutoResize"] = "truncate"
-        elif props.get("sizingH") == "hug" and props.get("sizingV") == "hug":
-            props["textAutoResize"] = "widthAndHeight"
+        elif props.get("sizingH") == "hug":
+            # Hugging is about the parent's auto layout, not about the text box:
+            # Figma already measured this box at the run's own advance width, and
+            # letting FigCraft shrink it re-wraps copy that fits on one line.
+            props["textAutoResize"] = "none"
         elif props.get("sizingV") == "hug" and props.get("sizingH") == "fixed":
             props["textAutoResize"] = "height"
         elif str(first_value(layout, "whiteSpace") or "").lower() == "nowrap":
@@ -405,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     unresolved: list[dict[str, Any]] = []
 
     for node in nodes:
-        geometry, missing = geometry_of(node)
+        geometry, missing = geometry_of(node, by_id)
         primitive = node["primitive"]
         is_text = primitive == "text"
         if primitive not in ALLOWED_PRIMITIVES or "merged-into-parent" in node.get("gaps", []):
@@ -514,6 +566,7 @@ def main(argv: list[str] | None = None) -> int:
     build_spec = {
         "version": 1,
         "target": {"rootId": root_ref, "nodeId": root_ref},
+        "coordinateSpace": "root-relative",
         "nodes": build_nodes,
         "warnings": [f"{item['dfsRef']}: unresolved {','.join(item['missing']) or 'payload'}" for item in unresolved],
     }

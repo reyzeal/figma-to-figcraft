@@ -38,7 +38,7 @@ Do not write one-off Python or shell snippets for artifact inspection, id mappin
 Normal ports use **one command**. Do not manually chain the individual steps below.
 
 ```bash
-python3 <skill>/scripts/figcraft_wiring.py run \
+python3 <skill>/scripts/figcraft.py run \
   --workdir /absolute/workdir \
   --file-key <fileKey> \
   --node-id <nodeId> \
@@ -126,7 +126,7 @@ python3 <skill>/scripts/build_direct.py \
 
 `layout-filter.json` is a JSON list of Figma ref prefixes that own auto layout. A node keeps its own layout keys only when its ref matches. A child keeps `sizingH`, `sizingV` and `absolute` only when its parent matches, because those keys need an auto-layout parent. `build_direct.py` also emits `index` from the DFS sibling order so auto-layout children keep Figma reading order.
 
-`build-direct-result.json` maps Figma refs to FigCraft ids. Place assets with the bundled tool using that map and the same filter:
+`build-direct-result.json` maps Figma refs to FigCraft ids. A new frame arrives with one white solid fill, so `build_direct.py` clears `fills` explicitly for every frame, component, section and slice whose spec asked for none — otherwise a wrapper Figma paints with nothing exports as a white card and reads as a wrong background rather than a missing one. Place assets with the bundled tool using that map and the same filter:
 
 ```bash
 python3 <skill>/scripts/asset_placer.py \
@@ -156,15 +156,23 @@ python3 <skill>/scripts/asset_coordinate_fixes.py --workdir /absolute/workdir
 python3 <skill>/scripts/asset_coordinate_fixes.py --workdir /absolute/workdir --commands-only
 ```
 
-When a frame must be offset from an existing page, let `figcraft_wiring.py` precompute the offset JSON instead of doing coordinate arithmetic by hand. It wires the existing helpers; it does not change them. Keep the original spec as `build-spec-original.json`.
+When a frame must be offset from an existing page, let `figcraft.py` precompute the offset JSON instead of doing coordinate arithmetic by hand. It wires the existing helpers; it does not change them. Keep the original spec as `build-spec-original.json`.
+
+Build specs declare `coordinateSpace`: `dfs_to_plan.py` emits `root-relative`, `plan_spec.py` emits `parent-relative`. Legacy specs without the field are treated as root-relative. `figcraft.py plan` converts both to one canonical root-relative `canonicalGeometry` for `file.import`, derives the parent's root-relative position from the full `parentRef` chain, and converts to parent-relative only in the final `node.set`. Never subtract a raw parent-local `x/y` from a root-relative target; nested parents make that arithmetic wrong. `verify` rechecks `pageX/pageY`, `canonicalGeometry` and `relativeX/relativeY` in the same space.
+
+A line drawn as a separator is flat on one axis: `0 x 17`. `create_node` drops the other dimension for exactly that shape, so the node arrives `0 x 0` and paints nothing. `build_direct.py` restores the box with one `node.set` right after creation (`degenerate_axis()`), because `node.set` keeps it. A zero-size frame is a real placeholder and is left alone.
+
+An imported SVG does not carry its paint. `file.import` gives every vector the same near-black fill and no stroke, so a stroke-only icon (`<svg fill="none">` with `stroke="#3B0764"` on the paths) arrives as a solid blob and a purple outline arrives black. `svg_ink()` reads the ink the file actually declares — an explicit shape `fill` first, else the shape `stroke` — and `ink_steps()` turns it into one `node.set` on `$importedChild`: stroke ink becomes `strokes` with its `strokeWeight`, fill ink becomes `fills`. Root `fill="none"` is not ink, so it is skipped. Both run inside the wrapper sequence the placer already builds; there is no separate repair pass.
+
+Conditional JSX assets are classified as `active`, `inactive` or `unknown` from function defaults. Only statically known-false branches are skipped: `showBadge = false` with `showBadge && (...)`, `showBadge ? <A /> : null`, the else branch when the default is true, and nested `&&` whose effective value is false. Dynamic conditions such as `items.length > 0 && <ItemIcon />` or an untyped prop remain `unknown` and keep their assets. Never treat `unknown` as false.
 
 ```bash
-python3 <skill>/scripts/figcraft_wiring.py prepare --workdir /absolute/workdir --offset-x 400
-python3 <skill>/scripts/figcraft_wiring.py build --workdir /absolute/workdir --root-id <pageId>
-python3 <skill>/scripts/figcraft_wiring.py plan --workdir /absolute/workdir --offset-x 400 \
+python3 <skill>/scripts/figcraft.py prepare --workdir /absolute/workdir --offset-x 400
+python3 <skill>/scripts/figcraft.py build --workdir /absolute/workdir --root-id <pageId>
+python3 <skill>/scripts/figcraft.py plan --workdir /absolute/workdir --offset-x 400 \
   --source-spec build-spec-original.json
-python3 <skill>/scripts/figcraft_wiring.py assets --workdir /absolute/workdir --dry-run
-python3 <skill>/scripts/figcraft_wiring.py assets --workdir /absolute/workdir
+python3 <skill>/scripts/figcraft.py assets --workdir /absolute/workdir --dry-run
+python3 <skill>/scripts/figcraft.py assets --workdir /absolute/workdir
 ```
 
 `plan` writes `asset-placement-ready.json` and `asset-execution-plan.json`; review those, then `assets` executes only those precomputed steps via the bundled MCP client. `assets` never calls `open_file`, so the current page stays selected.
@@ -185,7 +193,7 @@ Use the helper scripts for repeated verification queries:
 python3 <skill>/scripts/workdir_report.py --workdir /absolute/workdir
 python3 <skill>/scripts/workdir_report.py --workdir /absolute/workdir --ids 12242,12388
 python3 <skill>/scripts/text_literal_check.py --workdir /absolute/workdir --strict
-python3 <skill>/scripts/figcraft_wiring.py verify --workdir /absolute/workdir --offset-x 400 \
+python3 <skill>/scripts/figcraft.py verify --workdir /absolute/workdir --offset-x 400 \
   --root-id <newFrameId> --compare-image /absolute/workdir/figcraft-built.png \
   --compare-image /absolute/workdir/reference.png
 python3 <skill>/scripts/pixel_probe.py \
@@ -196,29 +204,98 @@ python3 <skill>/scripts/pixel_probe.py \
   --ref /absolute/workdir/reference.png \
   --built /absolute/workdir/figcraft-built.png \
   --target-width 1280 bbox --region 960,670,1032,710 --predicate dark
+python3 <skill>/scripts/figcraft.py geometry --workdir /absolute/workdir \
+  --root-id <newFrameId> --strict
 ```
 
 `pixel_probe.py` takes root coordinates from `build-spec.json`. It supports `sample`, `histogram`, `bbox`, `rows` and `grid`. Predicates are `dark`, `nonwhite`, `gray`, `purple`, `orange` and `colored`. Record the numbers in `verify.json`; do not describe differences with adjectives alone.
+
+`geometry` measures the built layers and compares every node against `geometry-metadata.json`. Read `distortion-report.json` before calling a build correct. `distorted` means an element that must keep its proportion changed shape; `scaled` means the proportion held and only the size differs; `free` means the role follows layout, so the ratio is not a constraint.
+
+Evidence is reported, not implied. `geometry-validation.json` carries `evidence.source`:
+
+- `figcraft-document` — the document answered and `evidence.layersMappedToFigma` layers were matched to a Figma ref. This is the only result that says anything about the render.
+- `build-spec` — only reached with an explicit `--no-document`. It compares input geometry with itself and proves arithmetic, not rendering.
+
+When a document is requested (`--root-id` or `--ids`) but **no** layer carries a `figmaRef`, the command exits 1 with `no-layer-mapped-to-a-figma-ref` instead of falling back to the spec.
+
+FigCraft has no API that stores a layer's originating Figma node, so no document ever carries `figmaRef` on its own. Pass the mapping explicitly:
+
+    geometry --workdir /tmp/port --fixture build-direct-result.json
+
+`--fixture` accepts `build-direct-result.json` (its `ids` object is already `figmaRef -> layerId`), a flat `{"1:2": 14030}` map, or `{"nodes": {...}}`. Each mapped layer is then measured by id, and the run reports `fixture-measured: 194 of 217` so a partial map is visible rather than assumed complete.
+
+Repair is opt-in and never touches the FigCraft document. It writes **`build-spec-repaired.json`**, a sibling of the spec it came from, then the normal build applies it:
+
+```bash
+python3 <skill>/scripts/figcraft.py geometry --workdir /absolute/workdir --repair-dry-run
+python3 <skill>/scripts/figcraft.py geometry --workdir /absolute/workdir --repair
+python3 <skill>/scripts/figcraft.py build --workdir /absolute/workdir \
+  --root-id <parentId> --use-repair
+python3 <skill>/scripts/figcraft.py geometry --workdir /absolute/workdir \
+  --root-id <newFrameId> --refresh --strict
+```
+
+The repaired spec is deliberately separate: `prepare` regenerates `build-spec.json` from `build-spec-original.json`, so an in-place repair would be erased by the next `prepare`. `--use-repair` fails loudly when no repaired spec exists instead of silently building the unrepaired one.
+
+Only roles with a deterministic geometry rule are corrected: `image`, `vector`, `icon`, `logo` whose policy sets `preserveAspect`. Text is never resized by ratio, containers and frames follow layout, and a `cropped` image keeps its crop. A node whose spec hugs one axis is `unsafe`, because the document owns that dimension. Everything else lands in `repair-plan.json` under `review` with the reason it was refused — show that list, do not overrule it by hand.
+
+`repair-plan.json` is the plan, `repair-journal.json` records what changed (`before`, `after`, `keptAxis`, `confidence`), and `build-spec-repaired.json` is the corrected input. A repair is a hypothesis: a spec that changed since the report is rejected as `spec-changed-since-report`, and nothing counts as fixed until the rebuilt geometry validates. If `--strict` still fails, fix the helper that emits the wrong size rather than patching the result.
+
+### Position, not just shape
+
+Aspect ratio answers "is it the right shape". It cannot answer "is it in the right place": a sidebar 48px wide in Figma and 320px wide in the build keeps every internal proportion and is still wrong. `layout_validator.py` covers that half, on the same measured tree, so it costs no extra document reads.
+
+Two coordinate spaces, because they fail differently:
+
+| space | reference | catches |
+| --- | --- | --- |
+| `root` | the Figma root frame | a panel framed against the artboard instead of its own parent |
+| `parent` | the node's nearest measured ancestor | a band that starts 114px too low inside a correct shell |
+
+Both sides are moved into the same space before they are subtracted: a build that sits elsewhere on the page is not a layout error, so the two roots are aligned first and only the remaining delta is scored. Offsets are divided by the *reference* box, never by the element — 2px is 2px whether the element is 8px or 800px wide.
+
+Thresholds (`POSITION_SEVERITY`, applied to both offset and size): `high` at 5%, `medium` at 2%, `low` at 1%, and `none` below that or within `SUBPIXEL_PX` (1px) on a size.
+
+Two exceptions keep the report honest rather than quiet:
+
+- **Sub-pixel text.** A measured text width carries a fraction of a pixel of rasterisation, so 1px on a 40px word is not reported.
+- **Text flow.** A text box is as big as its glyphs. Line count and characters are both read; when both match, a size difference is how the renderer reports the box and is not scored. A rewrap is scored.
+
+`geometry` runs it automatically and writes `layout-report.json`. The command's `status` is `pass` only when the shape pass and the position pass both pass. `--no-layout` skips it, `--layout-out` moves the report.
+
+A measured parent that says only where it sits still owns a content box, so its `relX`/`relY` is the origin for the context-only children inside it. Summing such a chain across several context-only levels is `child_offset()` in `dfs_scan.py`. Dropping the measured term collapses a 32px avatar to `(0,0)`; adding it twice doubles the offset.
 
 ## Helper scripts
 
 | Script | Purpose |
 | --- | --- |
-| `scripts/figcraft_wiring.py` | One-shot `run` plus `prepare`, `build`, `plan`, `assets`, `verify` subcommands. All coordinate arithmetic is emitted as JSON before mutation. |
+| `scripts/figcraft.py` | Command-line entry: one-shot `run` plus `prepare`, `build`, `plan`, `assets`, `verify`, `geometry` subcommands. All coordinate arithmetic is emitted as JSON before mutation; `plan` emits canonical root-relative geometry with nested-parent conversion; `geometry` scans aspect ratios and reports built distortions. |
 | `scripts/workdir_report.py` | Artifact sizes, source info, asset failures, scan gaps, plan and spec counts, build errors, placement failures and FigCraft id to Figma ref reverse map. |
 | `scripts/plan_to_dict.py` | Convert plan nodes from list to dict keyed by `dfsRef` or `id`, with a list backup. |
 | `scripts/asset_coordinate_fixes.py` | Generate parent-relative `node.set` commands for imported SVG roots. Writes `asset-coordinate-fixes.json`; never applies changes. |
 | `scripts/text_literal_check.py` | Find JSX wrappers or `${...}` text left in emitted scan, plan and spec files. `--strict` exits 1 on hits. |
 | `scripts/pixel_probe.py` | PIL sampling, color histograms, bounding boxes, row scans and coarse grids comparing the Figma reference with a FigCraft export. |
+| `scripts/geometry_analyzer.py` | Normalized geometry IR from `dfs-scan.json`: numeric `aspectRatio`, frame box, intrinsic asset box (SVG painted bounds, raster pixels), layout mode, constraints, sizing, visibility, asset ownership. Writes `geometry-metadata.json`. |
+| `scripts/aspect_ratio_validator.py` | Compare the IR with built FigCraft sizes per node role. Reports aspect-ratio error, scale error, status, severity. Writes `distortion-report.json`. |
+| `scripts/layout_validator.py` | Compare each node's position and size, in the root frame's space and in its parent's. Aligns the two roots first so a page offset is not scored, divides offsets by the reference box, tolerates sub-pixel text and unchanged text flow. Writes `layout-report.json`. |
+| `scripts/aspect_ratio_repair.py` | Turn `distortion-report.json` into safe size corrections. Preserved-aspect roles only; text, layout roles, cropped images and single-hug-axis nodes are refused with a reason. Writes `repair-plan.json`, `repair-journal.json` and `build-spec-repaired.json`; never edits the FigCraft document or the pre-repair spec. |
+| `scripts/asset_transaction.py` | Per-asset transaction journal: checkpoints, compensation records, interrupted-asset recovery and final status. |
+| `tests/test_dfs_scan.py` | Regression tests for DFS parsing, tri-state conditional asset visibility (`active`/`inactive`/`unknown`, including nested `&&` and ternary branches), and explicit-sized asset leaf hosts. |
 | `tests/test_helpers.py` | Regression tests for all helpers. Run with the main test file before delivery. |
+| `tests/test_asset_transactions.py` | Regression tests for rollback, verification gate, partial status, recovery and dry-run isolation. |
 | `tests/test_acquisition.py` | Regression tests for MCP SSE retry, bounded asset downloads and deterministic page search. |
+| `tests/test_geometry.py` | Regression tests for the geometry IR, asset-host ownership, intrinsic vs frame ratio, role policy, uniform-scale vs distortion, and the `geometry` wiring command. |
+| `tests/test_layout.py` | Regression tests for the position pass: shared page translation, sidebar width against the artboard, parent-space detection, sub-pixel text, text flow (rewrap vs same content), unmeasured nodes and a missing root. |
+| `tests/test_repair.py` | Regression tests for repair classification, the corrected size math (anchor axis and headroom), dry-run vs apply, artifact separation from `prepare`, and stale-report rejection. |
 
-Run all three test files after changing the parser, emitter, helpers, wiring or acquisition scripts:
+Run all four test files after changing the parser, emitter, helpers, wiring or acquisition scripts (the parser suite includes tri-state conditional visibility, nested conditions, dynamic conditions that stay `unknown`, and icon host sizing):
 
 ```bash
 python3 <skill>/tests/test_dfs_scan.py
 python3 <skill>/tests/test_helpers.py
 python3 <skill>/tests/test_acquisition.py
+python3 <skill>/tests/test_asset_transactions.py
 ```
 
 ## Work directory files
@@ -241,8 +318,9 @@ python3 <skill>/tests/test_acquisition.py
 | `build-direct-result.json` | Figma ref to FigCraft id map |
 | `asset-placement.json` | asset placement report |
 | `asset-placement-ready.json` | post-processed placement report with corrected page and parent-relative coordinates |
-| `asset-execution-plan.json` | exact command sequence for `figcraft_wiring.py assets` |
-| `asset-execution-result.json` | executed asset steps and MCP responses |
+| `asset-execution-plan.json` | exact command sequence for `figcraft.py assets` |
+| `asset-execution-result.json` | per-asset statuses, errors and MCP responses |
+| `asset-execution-journal.json` | transaction journal: operations, created ids, compensations and checkpoints |
 | `asset-coordinate-fixes.json` | generated parent-relative SVG root corrections |
 | `verify.json` | measured render comparisons from the manual flow |
 | `verify-wiring.json` | measured render comparisons from the one-shot run |
@@ -250,7 +328,10 @@ python3 <skill>/tests/test_acquisition.py
 
 ## Failure rules
 
-- A one-shot `status: fail` means the flow is flawed, not that the workdir needs manual repair. Fix the helper or its test and rerun `figcraft_wiring.py run`.
+- A one-shot `status: fail` means the flow is flawed, not that the workdir needs manual repair. Fix the helper or its test and rerun `figcraft.py run`.
+- `figcraft.py assets` exits 0 for `pass`, 2 for `partial` (at least one asset committed, another failed) and 1 for `fail`. Read `asset-execution-result.json` for the per-asset errors; the final report is written even when a session-level exception occurs.
+- Placeholder `edit.delete` runs only after `verify_replacement` confirms the imported root and child. If verification fails, the asset is rolled back (import root deleted) and the placeholder stays.
+- An asset journaled as `running` is an interrupted transaction: the next non-dry `assets` run compensates it before executing the new plan. `rollback_incomplete` means an operation had no automatic undo; do not treat it as a clean rollback.
 - A stale Figma session that produces malformed SSE is retried once with a fresh session by the one-shot command. Do not reuse the stale `--session-id`.
 - `unreferenced-assets-failed` is a warning when the failed asset is not attached to any emitted node; `referenced assets failed to download` is fatal.
 - `data/clientLanguages must be string` means the Figma context call used arrays. The acquisition wrapper uses comma-separated strings.

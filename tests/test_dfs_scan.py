@@ -214,6 +214,100 @@ class TestDfsScan(unittest.TestCase):
         self.assertEqual(vars_found, ["icon"])
         self.assertEqual(leaves, ["img"])
 
+    def test_explicitly_sized_asset_leaf_is_the_host(self) -> None:
+        outer = {"id": "item", "parentId": "menu",
+                 "classTokens": ["size-[32px]", "p-[8px]"],
+                 "assetVars": [], "text": ""}
+        icon = {"id": "icon", "parentId": "item",
+                "classTokens": ["size-[16px]"],
+                "assetVars": ["stack"], "text": ""}
+        host, vars_found, leaves = dfs_scan.find_asset_host(outer, [outer, icon])
+        self.assertEqual(host["id"], "icon")
+        self.assertEqual(vars_found, ["stack"])
+        self.assertEqual(leaves, ["icon"])
+
+    def test_component_asset_behind_false_default_condition_is_ignored(self) -> None:
+        source = """
+const imgAvatar = \"https://example/avatar.png\";
+const imgBadge = \"https://example/badge.svg\";
+function Circle({ showBadge = false }) {
+  return (
+    <div className=\"relative size-[32px]\">
+      <img src={imgAvatar} />
+      {showBadge && (
+        <div className=\"size-[8px]\"><img src={imgBadge} /></div>
+      )}
+    </div>
+  );
+}
+export default function Root() {
+  return <div data-node-id=\"1:1\"><Circle className=\"size-[32px]\" /></div>;
+}
+"""
+        component_assets = dfs_scan.parse_component_assets(source)
+        self.assertEqual(component_assets["Circle"], ["imgAvatar"])
+        nodes = {node["id"]: node for node in dfs_scan.parse_jsx(source, component_assets)}
+        self.assertEqual(nodes["1:1/jsx:Circle:2"]["assetVars"], ["imgAvatar"])
+
+    def _condition_assets(self, body: str, props: str = "") -> list[str]:
+        source = f"function C({props}) {{ return ({body}); }}"
+        return dfs_scan.parse_component_assets(source).get("C", [])
+
+    def test_true_default_keeps_conditional_asset(self) -> None:
+        body = "{showBadge && (<div><img src={imgBadge} /></div>)}"
+        self.assertEqual(self._condition_assets(body, "showBadge = true"), ["imgBadge"])
+
+    def test_ternary_visibility_follows_known_condition(self) -> None:
+        true_case = "{showBadge ? <img src={imgBadge} /> : null}"
+        false_case = "{showBadge ? null : <img src={imgFallback} />}"
+        self.assertEqual(self._condition_assets(true_case, "showBadge = true"), ["imgBadge"])
+        self.assertEqual(self._condition_assets(true_case, "showBadge = false"), [])
+        self.assertEqual(self._condition_assets(false_case, "showBadge = false"), ["imgFallback"])
+        self.assertEqual(self._condition_assets(false_case, "showBadge = true"), [])
+
+    def test_nested_conditional_uses_effective_state(self) -> None:
+        body = "{isPremium && (showBadge && <img src={imgBadge} />)}"
+        self.assertEqual(self._condition_assets(body, "showBadge = false"), [])
+        self.assertEqual(self._condition_assets(body, "showBadge = true, isPremium = false"), [])
+        self.assertEqual(self._condition_assets(body, "showBadge = true, isPremium = true"), ["imgBadge"])
+
+    def test_dynamic_condition_stays_unknown_and_keeps_asset(self) -> None:
+        count_case = "{items.length > 0 && <img src={imgItem} />}"
+        ternary_case = "{isPremium ? <img src={imgPremium} /> : <img src={imgFree} />}"
+        self.assertEqual(self._condition_assets(count_case), ["imgItem"])
+        self.assertEqual(self._condition_assets(ternary_case), ["imgPremium", "imgFree"])
+
+    def test_hidden_conditional_component_tag_is_not_parsed(self) -> None:
+        source = """
+const imgBadge = \"https://example/badge.svg\";
+function Badge() { return <img src={imgBadge} />; }
+export default function Root({ showBadge = false }) {
+  return (
+    <div data-node-id=\"1:1\">
+      {showBadge && <Badge />}
+      <span data-node-id=\"1:2\">x</span>
+    </div>
+  );
+}
+"""
+        nodes = dfs_scan.parse_jsx(source, dfs_scan.parse_component_assets(source))
+        self.assertNotIn("Badge", [node["tag"] for node in nodes])
+        self.assertEqual([node["assetVars"] for node in nodes], [[], []])
+
+    def test_asset_without_explicit_size_falls_back_to_ancestor(self) -> None:
+        outer = {"id": "item", "parentId": "menu",
+                 "classTokens": ["size-[14px]", "p-[6px]"],
+                 "assetVars": [], "text": ""}
+        middle = {"id": "wrap", "parentId": "item",
+                  "classTokens": ["flex"], "assetVars": [], "text": ""}
+        image = {"id": "img", "parentId": "wrap",
+                 "classTokens": ["absolute", "inset-0"],
+                 "assetVars": ["icon"], "text": ""}
+        host, vars_found, leaves = dfs_scan.find_asset_host(outer, [outer, middle, image])
+        self.assertEqual(host["id"], "item")
+        self.assertEqual(vars_found, ["icon"])
+        self.assertEqual(leaves, ["img"])
+
     def test_absolute_left_and_top_are_applied_to_inferred_geometry(self) -> None:
         parent_groups = dfs_scan.blank_groups()
         for key, value in {"relX": 10.0, "relY": 20.0, "width": 100.0, "height": 100.0}.items():
@@ -268,6 +362,44 @@ class TestDfsScan(unittest.TestCase):
         dfs_scan.infer_context_geometry([parent, child])
         self.assertEqual(dfs_scan.group_number(child["position"], "relX"), 4.0)
         self.assertEqual(dfs_scan.group_number(child["position"], "relY"), 4.0)
+
+    def test_nested_context_children_add_up_their_own_offsets(self) -> None:
+        # None of these three exists in Figma metadata, so the only geometry is
+        # what the classes say. The gap in the middle must sum, not restart.
+        measured = dfs_scan.blank_groups()
+        for key, value in {"relX": 0.0, "relY": 0.0, "width": 48.0, "height": 40.0}.items():
+            measured["position"][key] = dfs_scan.source_value(value, "metadata", key)
+        dfs_scan.parse_classes(["flex", "p-0"], measured)
+        spine = {"id": "spine", "parentId": "root", "primitive": "frame", "gaps": [],
+                 "position": measured["position"], "layout": measured["layout"],
+                 "alignment": measured["alignment"]}
+
+        header = dfs_scan.blank_groups()
+        dfs_scan.parse_classes(["flex", "p-[8px]"], header)
+        spine_child = {"id": "header", "parentId": "spine", "primitive": "frame",
+                       "gaps": ["metadata-node-missing"],
+                       "position": header["position"], "layout": header["layout"],
+                       "alignment": header["alignment"]}
+
+        avatar = dfs_scan.blank_groups()
+        dfs_scan.parse_classes(["flex", "size-[32px]"], avatar)
+        avatar_node = {"id": "avatar", "parentId": "header", "primitive": "frame",
+                       "gaps": ["metadata-node-missing"],
+                       "position": avatar["position"], "layout": avatar["layout"],
+                       "alignment": avatar["alignment"]}
+
+        logo = dfs_scan.blank_groups()
+        dfs_scan.parse_classes(["flex", "size-[16px]"], logo)
+        logo_node = {"id": "logo", "parentId": "avatar", "primitive": "frame",
+                     "gaps": ["metadata-node-missing"],
+                     "position": logo["position"], "layout": logo["layout"],
+                     "alignment": logo["alignment"]}
+
+        dfs_scan.infer_context_geometry([spine, spine_child, avatar_node, logo_node])
+        self.assertEqual(dfs_scan.group_number(avatar_node["position"], "relX"), 8.0)
+        self.assertEqual(dfs_scan.group_number(avatar_node["position"], "relY"), 8.0)
+        self.assertEqual(dfs_scan.group_number(logo_node["position"], "relX"), 8.0)
+        self.assertEqual(dfs_scan.group_number(logo_node["position"], "relY"), 8.0)
 
     def test_text_filling_a_centered_parent_is_center_aligned(self) -> None:
         parent_groups = dfs_scan.blank_groups()
@@ -366,7 +498,8 @@ class TestDfsToPlan(unittest.TestCase):
         props = dfs_to_plan.auto_layout_properties(hugging, None)
         self.assertEqual(props["sizingH"], "hug")
         self.assertEqual(props["sizingV"], "hug")
-        self.assertEqual(props["textAutoResize"], "widthAndHeight")
+        # A hug box keeps Figma's measured width instead of re-wrapping to fit.
+        self.assertEqual(props["textAutoResize"], "none")
 
     def test_direct_builder_keeps_text_autoresize_without_layout_prefix(self) -> None:
         normalized = build_direct.normalize_props({
@@ -381,7 +514,9 @@ class TestDfsToPlan(unittest.TestCase):
         }, [])
         self.assertNotIn("sizingH", normalized["props"])
         self.assertNotIn("sizingV", normalized["props"])
-        self.assertEqual(normalized["props"]["textAutoResize"], "widthAndHeight")
+        # `sizingH`/`sizingV` are gone, so nothing may shrink the measured box.
+        # Still not a shrinking box: `none` or gone, never `widthAndHeight`.
+        self.assertNotEqual(normalized["props"].get("textAutoResize"), "widthAndHeight")
         self.assertEqual(normalized["props"]["textAlign"], "center")
         self.assertEqual(normalized["text"], "Contact")
 
@@ -418,7 +553,7 @@ class TestDfsToPlan(unittest.TestCase):
             self.assertEqual(by_ref["1:3"]["properties"]["textAlign"], "center")
             self.assertEqual(by_ref["1:3"]["properties"]["textAlignVertical"], "middle")
             self.assertEqual(by_ref["1:3"]["properties"]["sizingH"], "hug")
-            self.assertEqual(by_ref["1:3"]["properties"]["textAutoResize"], "widthAndHeight")
+            self.assertEqual(by_ref["1:3"]["properties"]["textAutoResize"], "none")
             self.assertEqual(by_ref["1:1"]["index"], 0)
             self.assertEqual(by_ref["1:2"]["index"], 0)
             updated = json.loads((directory / "asset-map.json").read_text(encoding="utf-8"))

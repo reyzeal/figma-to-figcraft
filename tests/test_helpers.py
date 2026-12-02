@@ -15,7 +15,9 @@ SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import asset_coordinate_fixes  # noqa: E402
+import figcraft  # noqa: E402
 import figcraft_wiring  # noqa: E402
+import plan_spec  # noqa: E402
 import pixel_probe  # noqa: E402
 import plan_to_dict  # noqa: E402
 import text_literal_check  # noqa: E402
@@ -53,7 +55,7 @@ class TestHelperScripts(unittest.TestCase):
         self.assertIsInstance(json.loads(backup.read_text(encoding="utf-8"))["nodes"], list)
 
     def test_wiring_parser_exposes_lookup_tuning(self) -> None:
-        opts = figcraft_wiring.parser().parse_args([
+        opts = figcraft.parser().parse_args([
             "run", "--workdir", str(self.workdir), "--file-key", "key",
             "--node-id", "1:2", "--lookup-workers", "12", "--refresh-page-cache",
         ])
@@ -85,6 +87,73 @@ class TestHelperScripts(unittest.TestCase):
             {"command": "node.set", "params": {"id": 200, "x": 0.0, "y": 50.0}}
         ])
         self.assertEqual(report["skipped"], [])
+
+    def test_execution_entry_canonical_coordinates_with_nested_parent(self) -> None:
+        spec = {
+            "coordinateSpace": "parent-relative",
+            "nodes": [
+                {"figmaRef": "1:1", "parentRef": None, "dfsIndex": 0,
+                 "geometry": {"x": 0, "y": 0}},
+                {"figmaRef": "1:2", "parentRef": "1:1", "dfsIndex": 1,
+                 "geometry": {"x": 100, "y": 20}},
+                {"figmaRef": "1:3", "parentRef": "1:2", "dfsIndex": 2,
+                 "geometry": {"x": 30, "y": 50}},
+                {"figmaRef": "1:4", "parentRef": "1:3", "dfsIndex": 3,
+                 "geometry": {"x": 5, "y": 6}},
+            ],
+        }
+        inferred = {"1:1": {"x": 200, "y": 400}}
+        self.assertEqual(figcraft_wiring.root_relative_position(spec, "1:4", inferred),
+                         (335.0, 476.0))
+        self.assertEqual(figcraft_wiring.root_relative_position(spec, "1:3", inferred),
+                         (330.0, 470.0))
+        args = {
+            "placeholder": 88,
+            "steps": [
+                {"command": "file.import", "params": {"path": "icon.svg", "x": 335, "y": 476}},
+                {"command": "node.reparent", "params": {"parent": 99, "index": 0}},
+                {"command": "node.set", "params": {
+                    "absolute": True, "id": "$imported", "x": 0, "y": 0,
+                    "width": 24, "height": 24}},
+            ],
+        }
+        entry = figcraft_wiring.make_execution_entry(
+            "icon:1:4", "sequence", args, spec, {99: "1:3"},
+            -200, -400, inferred)
+        self.assertEqual((entry["pageX"], entry["pageY"]), (335.0, 476.0))
+        self.assertEqual((entry["parentRoot"]["x"], entry["parentRoot"]["y"]),
+                         (330.0, 470.0))
+        self.assertEqual((entry["relativeX"], entry["relativeY"]), (5.0, 6.0))
+        self.assertEqual(entry["coordinateSpace"], "root-relative")
+        self.assertEqual(entry["canonicalGeometry"], {
+            "coordinateSpace": "root-relative", "x": 335.0, "y": 476.0})
+        self.assertEqual(entry["relativeCoordinateSpace"], "parent-relative")
+        self.assertEqual((entry["steps"][0]["params"]["x"],
+                          entry["steps"][0]["params"]["y"]), (335.0, 476.0))
+        self.assertEqual((entry["steps"][-1]["params"]["x"],
+                          entry["steps"][-1]["params"]["y"]), (5.0, 6.0))
+        self.assertNotIn("absolute", entry["steps"][-1]["params"])
+
+        root_relative = json.loads(json.dumps(spec))
+        root_relative["coordinateSpace"] = "root-relative"
+        root_relative["nodes"][1]["geometry"] = {"x": 100, "y": 20}
+        root_relative["nodes"][2]["geometry"] = {"x": 130, "y": 70}
+        root_relative["nodes"][3]["geometry"] = {"x": 135, "y": 76}
+        same = figcraft_wiring.make_execution_entry(
+            "icon:1:4", "sequence", args, root_relative, {99: "1:3"},
+            0, 0, inferred)
+        self.assertEqual((same["pageX"], same["pageY"]), (335.0, 476.0))
+        self.assertEqual((same["relativeX"], same["relativeY"]), (5.0, 6.0))
+
+    def test_spec_generators_declare_coordinate_space(self) -> None:
+        spec = plan_spec.build({
+            "target": {"rootId": "1:1"},
+            "nodes": {"1:1": {"parentRef": None, "geometry": {
+                "x": 0, "y": 0, "width": 100, "height": 100}}},
+        })
+        self.assertEqual(spec["coordinateSpace"], "parent-relative")
+        self.assertEqual(figcraft_wiring.spec_coordinate_space({}), "root-relative")
+        self.assertEqual(figcraft_wiring.spec_coordinate_space(spec), "parent-relative")
 
     def test_text_literal_check_flags_wrappers_only(self) -> None:
         spec = self.workdir / "build-spec.json"
@@ -137,7 +206,7 @@ class TestHelperScripts(unittest.TestCase):
                 "8575:99232")
 
     def test_run_subcommand_exists(self) -> None:
-        args = figcraft_wiring.parser().parse_args([
+        args = figcraft.parser().parse_args([
             "run", "--workdir", "/tmp/port", "--file-key", "KEY",
             "--node-id", "1:2", "--offset-x", "400",
         ])

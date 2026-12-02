@@ -12,7 +12,7 @@ This is the successor to the archived `figma-to-figcraft-port` skill. It is stan
 
 ## What changed from the old skill
 
-- One default command, `figcraft_wiring.py run`, replaces the manual acquire → scan → plan → build → place chain.
+- One default command, `figcraft.py run`, replaces the manual acquire → scan → plan → build → place chain.
 - Every coordinate repair and asset command is written to JSON **before** FigCraft is mutated. LLM work is review, not arithmetic.
 - A full DFS node audit is the source of truth. Unsupported nodes stay in `containers` and `gaps` instead of becoming approximate frames.
 - The builder emits exact direct types: `frame`, `section`, `slice`, `rectangle`, `ellipse`, `polygon`, `star`, `line`, `text`, `component` and `vector`.
@@ -23,7 +23,7 @@ This is the successor to the archived `figma-to-figcraft-port` skill. It is stan
 ## One-shot run
 
 ```bash
-python3 <skill>/scripts/figcraft_wiring.py run \
+python3 <skill>/scripts/figcraft.py run \
   --workdir /absolute/workdir \
   --file-key <fileKey> \
   --node-id <nodeId> \
@@ -46,6 +46,8 @@ Useful flags:
 The command writes these artifacts before touching FigCraft: `build-spec-original.json`, `layout-offset.json`, `build-spec.json`, `figcraft-plan.json`, `asset-placement-ready.json` and `asset-execution-plan.json`. It then builds, dry-runs asset execution, applies it, exports the new frame and compares it with the Figma reference. `port-run.json` is the final evidence.
 
 A failed asset that no emitted node references is a warning. A failed asset that **is** referenced is fatal. If `status: fail` appears, repair the helper or its test and rerun the single command. Do not hand-edit the generated JSON or patch the document manually.
+
+`assets` executes each placement as a small transaction. It journals every command and created node id, checkpoints after each asset, and rolls back a failed asset (including deleting an orphaned import root) before continuing. The placeholder is deleted only after the imported root and child are verified. `asset-execution-result.json` reports `pass` (exit 0), `partial` (exit 2, some assets committed) or `fail` (exit 1, none committed or a session error). An interrupted asset recorded as `running` in the journal is compensated on the next non-dry run.
 
 ## Pipeline
 
@@ -137,7 +139,8 @@ figma-to-figcraft/
 │   ├── dfs-schema.md           # exact dfs-scan.json contract
 │   └── figcraft-emission.md    # plan, build spec, asset placement, verification
 ├── scripts/
-│   ├── figcraft_wiring.py      # one-shot run + prepare/build/plan/assets/verify
+│   ├── figcraft.py             # CLI: run + prepare/build/plan/assets/verify/geometry
+│   ├── figcraft_wiring.py      # handlers and coordinate arithmetic behind the CLI
 │   ├── acquire.py              # concurrent Figma fetch + bounded page lookup
 │   ├── dfs_scan.py             # preorder DFS audit
 │   ├── dfs_to_plan.py          # direct-primitive emission plan and build spec
@@ -174,7 +177,8 @@ There is no `scripts/vendor/` directory. All helpers are first-class files in `s
 | `build-direct-result.json` | Figma ref to FigCraft id map |
 | `asset-placement-ready.json` | placement with page and parent-relative coordinates corrected |
 | `asset-execution-plan.json` | exact command sequence for `assets` |
-| `asset-execution-result.json` | executed steps and MCP responses |
+| `asset-execution-result.json` | per-asset statuses, errors and MCP responses |
+| `asset-execution-journal.json` | transaction journal: operations, created ids, compensations and checkpoints |
 | `figcraft-built.png` | exported result frame |
 | `verify-wiring.json` | measured comparison numbers |
 | `port-run.json` | final one-shot report: steps, warnings, root id and comparisons |
@@ -193,7 +197,7 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q scripts tests
 ```
 
-The suite has 39 tests. It covers DFS parsing, primitive emission, acquisition retry and bounded parallelism, coordinate arithmetic, plan conversion, helper reports and the one-shot wiring parser.
+The suite has 55 tests. It covers DFS parsing, primitive emission, acquisition retry and bounded parallelism, coordinate arithmetic, plan conversion, helper reports, the one-shot wiring parser, canonical root-relative execution coordinates with nested parents, transactional asset execution with compensation and recovery, tri-state conditional asset visibility with nested `&&` and ternary branches, and explicit-sized asset leaves used as the placement host.
 
 ## License
 

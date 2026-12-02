@@ -3,20 +3,17 @@
 
 This is wiring only: existing figma-to-figcraft helpers keep their behaviour.
 The LLM reviews the generated JSON instead of hand-calculating x/y offsets.
+The handlers take a parsed `argparse.Namespace`; `figcraft.py` owns the parser
+and the command line, so this module stays importable without side effects.
 
-Subcommands:
-    prepare  write the offset spec + layout-offset.json, dry-run the build
-    plan     turn the dry-run asset report into a ready-to-execute JSON plan
-    assets   execute that plan through the FigCraft MCP client (no open_file)
-    verify   check the generated JSON and optionally compare captures
-
-Example:
-    python3 figcraft_wiring.py prepare --workdir /tmp/port --offset-x 400
-    python3 figcraft_wiring.py build --workdir /tmp/port --root-id 12463
-    python3 figcraft_wiring.py plan --workdir /tmp/port --offset-x 400
-    python3 figcraft_wiring.py assets --workdir /tmp/port
-    python3 figcraft_wiring.py verify --workdir /tmp/port --root-id 12563 \
-        --compare-image /tmp/port/figcraft-built.png
+Handlers:
+    cmd_prepare   write the offset spec + layout-offset.json, dry-run the build
+    cmd_build     apply the precomputed spec
+    cmd_plan      turn the dry-run asset report into a ready-to-execute JSON plan
+    cmd_assets    execute that plan through the FigCraft MCP client (no open_file)
+    cmd_verify    check the generated JSON and optionally compare captures
+    cmd_geometry  measure built sizes and report aspect-ratio distortions
+    cmd_run       one-shot port from acquisition to measured verification
 """
 from __future__ import annotations
 
@@ -27,11 +24,12 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, Optional
 
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
+import asset_transaction as tx  # noqa: E402
 from asset_placer import (  # noqa: E402
     asset_records,
     build_commands,
@@ -48,6 +46,10 @@ DOWNLOAD_ASSETS = SCRIPTS / "download_assets.py"
 DFS_SCAN = SCRIPTS / "dfs_scan.py"
 DFS_TO_PLAN = SCRIPTS / "dfs_to_plan.py"
 PLAN_TO_DICT = SCRIPTS / "plan_to_dict.py"
+GEOMETRY_ANALYZER = SCRIPTS / "geometry_analyzer.py"
+ASPECT_RATIO_VALIDATOR = SCRIPTS / "aspect_ratio_validator.py"
+ASPECT_RATIO_REPAIR = SCRIPTS / "aspect_ratio_repair.py"
+LAYOUT_VALIDATOR = SCRIPTS / "layout_validator.py"
 DEFAULT_SOURCE_SPEC = "build-spec-original.json"
 
 
@@ -145,12 +147,199 @@ def reverse_ids(result: dict[str, Any]) -> dict[int, str]:
     return {layer_id: ref for ref, layer_id in collect_ids(result).items()}
 
 
+def spec_coordinate_space(spec: dict[str, Any]) -> str:
+    space = spec.get("coordinateSpace")
+    return space if space in ("root-relative", "parent-relative") else "root-relative"
+
+
+def root_relative_position(spec: dict[str, Any], ref: Any,
+                           inferred: dict[str, Any] | None = None) -> tuple[float, float]:
+    """Return one canonical root-relative position for a spec ref.
+
+    Parent-relative specs sum the ancestor chain. Root-relative specs already
+    carry the canonical value; the layout root offset is a global shift, so it
+    must be added to every node instead of subtracted from children.
+
+    A spec that carries absolute device coordinates (`geometry.absX`/`absY`,
+    which `dfs_to_plan.py` copies from the scan) is normalised in the space the
+    build actually uses: every position is measured from the root frame, never
+    from a parent. Mixing the two is how an 18px bell icon was written at
+    `relX -1237` inside a 36px badge: the parent was subtracted twice, once by
+    the build and once by this sum.
+    """
+    inferred = inferred or {}
+    nodes = {canonical_ref(node.get("figmaRef", "")): node
+             for node in spec.get("nodes", []) if isinstance(node, dict)}
+    shift = inferred.get(root_ref(spec), {}) or {}
+    shift_x = float(shift.get("x", 0) or 0)
+    shift_y = float(shift.get("y", 0) or 0)
+    absolute = absolute_position(spec, ref)
+    if absolute is not None:
+        root = root_origin(spec)
+        if root is not None:
+            return (absolute[0] - root[0] + shift_x,
+                    absolute[1] - root[1] + shift_y)
+    parent_relative = spec_coordinate_space(spec) == "parent-relative"
+    current = canonical_ref(ref or "")
+    x = y = 0.0
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        node = nodes.get(current, {})
+        geometry = dict(node.get("geometry", {}) or {})
+        own = inferred.get(current, {}) or {}
+        if parent_relative:
+            geometry.update(own)
+            x += float(geometry.get("x", 0) or 0)
+            y += float(geometry.get("y", 0) or 0)
+            current = canonical_ref(node.get("parentRef") or "")
+        else:
+            if own:
+                geometry.update(own)
+                x += float(geometry.get("x", 0) or 0)
+                y += float(geometry.get("y", 0) or 0)
+            else:
+                x += float(geometry.get("x", 0) or 0) + shift_x
+                y += float(geometry.get("y", 0) or 0) + shift_y
+            break
+    return x, y
+
+
+def absolute_position(spec: dict[str, Any], ref: Any) -> tuple[float, float] | None:
+    """The device position a spec node records, if the plan kept one."""
+    wanted = canonical_ref(ref or "")
+    for node in spec.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        if canonical_ref(node.get("figmaRef", "")) != wanted:
+            continue
+        geometry = node.get("geometry") or {}
+        x, y = geometry.get("absX"), geometry.get("absY")
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            return float(x), float(y)
+        return None
+    return None
+
+
+def root_origin(spec: dict[str, Any]) -> tuple[float, float] | None:
+    """The absolute corner the build's root frame sits at."""
+    root = canonical_ref(root_ref(spec))
+    nodes = [node for node in spec.get("nodes", []) if isinstance(node, dict)]
+    for node in nodes:
+        if node.get("parentRef") in (None, "") and canonical_ref(
+                node.get("figmaRef", "")) == root:
+            geometry = node.get("geometry") or {}
+            x, y = geometry.get("absX"), geometry.get("absY")
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                return float(x), float(y)
+            break
+    for node in nodes:
+        if node.get("parentRef") in (None, ""):
+            geometry = node.get("geometry") or {}
+            x, y = geometry.get("x"), geometry.get("y")
+            if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+                return float(x), float(y)
+    return None
+
+
 def final_import_step(steps: list[dict[str, Any]]) -> dict[str, Any] | None:
     hits = [step for step in steps
             if step.get("command") == "node.set"
             and step.get("params", {}).get("id") == "$imported"
             and "x" in step.get("params", {})]
     return hits[-1] if hits else None
+
+
+def make_raster_entry(name: str, steps: list[dict[str, Any]], source_spec: dict[str, Any],
+                      ids_reverse: dict[int, str], inferred: dict[str, Any]) -> dict[str, Any]:
+    """A raster places its own layer, so the page position and the placed id are resolved here.
+
+    `image.place` takes page coordinates when given a parent, but the plan is
+    written root-relative; convert once here rather than per call site. The
+    layer it creates is the one the following `node.set` steps need by name.
+    """
+    place = next((s for s in steps if s.get("command") in ("image.place", "file.placeImage")), None)
+    if place is None:
+        raise ValueError(f"{name}: raster sequence has no image.place step")
+    params = place.setdefault("params", {})
+    ref = canonical_ref(name.split(":", 1)[-1])
+    page_x, page_y = root_relative_position(source_spec, ref, inferred)
+    parent_id = params.get("parent")
+    parent_ref = ids_reverse.get(parent_id) if isinstance(parent_id, int) else None
+    parent_x, parent_y = placeable_origin(source_spec, parent_ref, parent_id, inferred)
+    params["x"] = page_x - parent_x
+    params["y"] = page_y - parent_y
+    for step in steps:
+        if step.get("command") == "node.set" and step.get("params", {}).get("id") == "$placed":
+            # `image.place` sets `$placed` itself; everything else keeps its name.
+            step["params"]["id"] = "$placed"
+    return {
+        "asset": name,
+        "tool": "sequence",
+        "placeholder": next((s["params"]["ids"][0] for s in steps
+                             if s.get("command") == "edit.delete"), None),
+        "parent": parent_id,
+        "importPath": params.get("path"),
+        "coordinateSpace": "root-relative",
+        "canonicalGeometry": {"coordinateSpace": "root-relative", "x": page_x, "y": page_y},
+        "parentRoot": {"x": parent_x, "y": parent_y},
+        "pageX": page_x,
+        "pageY": page_y,
+        "relativeCoordinateSpace": "parent-relative",
+        "relativeX": params["x"],
+        "relativeY": params["y"],
+        "width": params.get("width"),
+        "height": params.get("height"),
+        "steps": steps,
+    }
+
+
+def placeable_origin(source_spec: dict[str, Any], parent_ref: Any, parent_id: Any,
+                     inferred: dict[str, Any]) -> tuple[float, float]:
+    """Where a parent layer really is, in root-relative coordinates.
+
+    The spec can only answer for a node it knows. A node the build had to
+    invent has no Figma box to subtract, so the position FigCraft gave it is
+    the only truth, and that is the layer's own place, not the Figma origin.
+    """
+    if parent_ref:
+        return root_relative_position(source_spec, parent_ref, inferred)
+    if isinstance(parent_id, int):
+        placed = node_position(parent_id)
+        if placed is not None:
+            root = lowest_node_position()
+            if root is None:
+                return placed
+            return placed[0] - root[0], placed[1] - root[1]
+    return 0.0, 0.0
+
+
+def node_position(node_id: int) -> tuple[float, float] | None:
+    with Client(client_name="figma-to-figcraft-wiring-origin") as client:
+        try:
+            node = client.tool("get_node", {"id": node_id, "depth": 0,
+                                            "fields": ["id", "x", "y", "absolute"]})
+        except RuntimeError:
+            return None
+    absolute = node.get("absolute") if isinstance(node, dict) else None
+    if isinstance(absolute, dict) and "x" in absolute:
+        return float(absolute["x"]), float(absolute["y"])
+    if isinstance(node, dict) and "x" in node:
+        return float(node["x"]), float(node["y"])
+    return None
+
+
+def lowest_node_position() -> tuple[float, float] | None:
+    with Client(client_name="figma-to-figcraft-wiring-origin") as client:
+        try:
+            document = client.tool("inspect_document", {"depth": 1})
+        except RuntimeError:
+            return None
+    for page in (document.get("pages") or []) if isinstance(document, dict) else []:
+        for layer in (page.get("children") or []):
+            if isinstance(layer, dict) and "x" in layer:
+                return float(layer["x"]), float(layer["y"])
+    return None
 
 
 def make_execution_entry(name: str, tool: str, args: dict[str, Any],
@@ -161,30 +350,30 @@ def make_execution_entry(name: str, tool: str, args: dict[str, Any],
 
     steps = copy.deepcopy(args.get("steps", []))
     import_step = next((s for s in steps if s.get("command") == "file.import"), None)
+    if import_step is None:
+        return make_raster_entry(name, steps, source_spec, ids_reverse, inferred)
     reparent = next((s for s in steps if s.get("command") == "node.reparent"), None)
     final = final_import_step(steps)
-    if not (import_step and reparent and final):
+    if not (reparent and final):
         raise ValueError(f"{name}: incomplete SVG sequence")
 
-    target_x = float(final["params"]["x"])
-    target_y = float(final["params"]["y"])
     ref = canonical_ref(name.split(":", 1)[-1])
-    own_offset = inferred.get(ref, {})
-    page_x = target_x + (0 if "x" in own_offset else dx)
-    page_y = target_y + (0 if "y" in own_offset else dy)
+    page_x, page_y = root_relative_position(source_spec, ref, inferred)
 
     parent_id = reparent["params"].get("parent")
     parent_ref = ids_reverse.get(parent_id) if isinstance(parent_id, int) else None
-    parent_node = next((n for n in source_spec.get("nodes", [])
-                        if canonical_ref(n.get("figmaRef", "")) == canonical_ref(parent_ref or "")), None)
-    parent_geometry = (parent_node or {}).get("geometry", {})
-    parent_x = float(parent_geometry.get("x", 0) or 0)
-    parent_y = float(parent_geometry.get("y", 0) or 0)
+    # A parent with no ref of its own is a layer the build invented, and a
+    # context-only parent keeps the FigCraft coordinates it was created with.
+    # Pointing the report at the Figma origin of a layer that does not exist
+    # is how a raster landed at (0,0) inside a badge offset (100,23.5).
+    parent_x, parent_y = placeable_origin(source_spec, parent_ref, parent_id, inferred)
+    relative_x = page_x - parent_x
+    relative_y = page_y - parent_y
 
     import_step["params"]["x"] = page_x
     import_step["params"]["y"] = page_y
-    final["params"]["x"] = target_x - parent_x
-    final["params"]["y"] = target_y - parent_y
+    final["params"]["x"] = relative_x
+    final["params"]["y"] = relative_y
     # FigCraft x/y are parent-relative after reparent; the dry-run absolute
     # flag must not be sent for this corrected node.set.
     final["params"].pop("absolute", None)
@@ -196,8 +385,12 @@ def make_execution_entry(name: str, tool: str, args: dict[str, Any],
         "parent": parent_id,
         "index": reparent["params"].get("index"),
         "importPath": import_step["params"].get("path"),
+        "coordinateSpace": "root-relative",
+        "canonicalGeometry": {"coordinateSpace": "root-relative", "x": page_x, "y": page_y},
+        "parentRoot": {"x": parent_x, "y": parent_y},
         "pageX": page_x,
         "pageY": page_y,
+        "relativeCoordinateSpace": "parent-relative",
         "relativeX": final["params"]["x"],
         "relativeY": final["params"]["y"],
         "width": final["params"].get("width"),
@@ -215,7 +408,9 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
     dump(workdir / "layout-offset.json", {"inferred": inferred})
     dump(workdir / args.spec_out, offset_spec(source, args.offset_x, args.offset_y))
-    if args.spec_out != "build-spec.json":
+    # prepare regenerates the spec from the original; a repaired spec is a
+    # separate artifact and must survive, otherwise --repair is silently lost.
+    if args.spec_out != "build-spec.json" and not (workdir / "build-spec.json").is_file():
         dump(workdir / "build-spec.json", offset_spec(source, args.offset_x, args.offset_y))
 
     dry = workdir / "build-direct-dryrun.json"
@@ -231,11 +426,18 @@ def cmd_prepare(args: argparse.Namespace) -> int:
 
 def cmd_build(args: argparse.Namespace) -> int:
     workdir = Path(args.workdir).expanduser().resolve()
+    spec = args.spec_out
+    if getattr(args, "use_repair", False):
+        repaired = workdir / "build-spec-repaired.json"
+        if not repaired.is_file():
+            raise FileNotFoundError(
+                f"--use-repair needs {repaired}; run geometry --repair first")
+        spec = repaired.name
     subprocess.run([sys.executable, str(BUILD_DIRECT), "--workdir", str(workdir),
-                    "--spec", args.spec_out, "--root-id", str(args.root_id),
+                    "--spec", spec, "--root-id", str(args.root_id),
                     "--layout-filter", str(workdir / args.layout_filter),
                     "--apply"], check=True)
-    print(json.dumps({"status": "pass", "rootId": args.root_id}, indent=2))
+    print(json.dumps({"status": "pass", "rootId": args.root_id, "spec": spec}, indent=2))
     return 0
 
 
@@ -287,54 +489,197 @@ def cmd_plan(args: argparse.Namespace) -> int:
     return 0 if not fatal_skipped else 1
 
 
-def cmd_assets(args: argparse.Namespace) -> int:
+def _asset_client(client_factory=None):
+    if client_factory is not None:
+        return client_factory()
+    return Client(client_name="figma-to-figcraft-wiring")
+
+
+def _run_step(client: Any, command: str, params: dict[str, Any], entry: dict[str, Any],
+              record: dict[str, Any], state: dict[str, Any], journal: dict[str, Any],
+              journal_path: Path, request: dict[str, Any] | None = None) -> Any:
+    snapshots = tx.capture_snapshots(client, command, params, state["createdIds"])
+    try:
+        response = client.tool("run_command", request or {"command": command, "params": params})
+    except Exception as error:  # noqa: BLE001 - classified by the caller
+        raise tx.AssetFailure(command, str(error)) from error
+    if tx.response_failed(response):
+        raise tx.AssetFailure(command, tx.response_message(response))
+
+    operation = {"command": command, "params": params, "response": response,
+                 "status": "success", "createdIds": [], "compensations": [],
+                 "before": {str(key): value for key, value in snapshots.items()}}
+    record["responses"].append({"command": command, "params": params, "response": response})
+
+    if command == "file.import":
+        imported = response.get("id") if isinstance(response, dict) else response
+        if not isinstance(imported, int) or isinstance(imported, bool):
+            raise tx.AssetFailure(command,
+                                  f"{entry.get('asset')}: file.import returned no id: {response}")
+        state["createdIds"].append(imported)
+        state["imported"] = imported
+        operation["createdIds"] = [imported]
+        undo = tx.compensation_records(command, params, {}, state["createdIds"])[0]
+        state["compensations"].append(undo)
+        operation["compensations"].append(undo)
+        state["operations"].append(operation)
+        tx.save_journal(journal_path, journal)
+        try:
+            node = client.tool("get_node", {"id": imported, "depth": 1})
+        except Exception as error:  # noqa: BLE001 - an orphan must be journaled first
+            raise tx.AssetFailure(command, str(error)) from error
+        children = node.get("children") if isinstance(node, dict) else None
+        child = children[0].get("id") if children else None
+        if not isinstance(child, int) or isinstance(child, bool):
+            raise tx.AssetFailure(command, f"{entry.get('asset')}: imported SVG has no child")
+        state["importedChild"] = child
+        state["createdIds"].append(child)
+        operation["createdIds"] = [imported, child]
+        operation["importedChild"] = child
+        tx.save_journal(journal_path, journal)
+        return response
+
+    undo = tx.compensation_records(command, params, snapshots, state["createdIds"])
+    state["compensations"].extend(undo)
+    operation["compensations"].extend(undo)
+    state["operations"].append(operation)
+    tx.save_journal(journal_path, journal)
+    return response
+
+def _execute_asset(client: Any, entry: dict[str, Any], args: argparse.Namespace,
+                   record: dict[str, Any], state: dict[str, Any],
+                   journal: dict[str, Any], journal_path: Path) -> None:
+    state["status"] = "running"
+    tx.save_journal(journal_path, journal)
+    if entry.get("tool") != "sequence":
+        request = entry.get("args", {}) or {}
+        command = request.get("command", "unknown")
+        if args.dry_run:
+            record["responses"].append({"command": command, "params": request.get("params"),
+                                        "response": {"id": "DRY_RUN"}})
+        else:
+            _run_step(client, command, request.get("params", {}) or {}, entry, record,
+                      state, journal, journal_path, request=request)
+        state["status"] = "committed"
+        record["status"] = "committed"
+        return
+
+    imported = None
+    imported_child = None
+    deferred: list[dict[str, Any]] = []
+    for step in entry.get("steps", []):
+        command = step.get("command")
+        if command == "edit.delete":
+            deferred.append(step)
+            continue
+        if args.dry_run:
+            # Record the resolved plan only; never mutate the document.
+            record["responses"].append({
+                "command": command,
+                "params": substitute(step.get("params", {}), "$imported", "$importedChild"),
+                "response": {"id": "DRY_RUN"},
+            })
+            continue
+        # `$placed` is the id `image.place` returns; `substitute` resolves it in
+        # one pass so a raster sequence does not depend on a second helper.
+        params = substitute(step.get("params", {}), imported, imported_child,
+                            state.get("placed"))
+        response = _run_step(client, command, params, entry, record, state, journal, journal_path)
+        if command == "file.import":
+            imported = state["imported"]
+            imported_child = state["importedChild"]
+        elif command == "image.place" and isinstance(response, dict):
+            placed = response.get("id")
+            if isinstance(placed, int) and not isinstance(placed, bool):
+                state["placed"] = placed
+
+    if args.dry_run:
+        for step in deferred:
+            record["responses"].append({
+                "command": step.get("command"),
+                "params": substitute(step.get("params", {}), "$imported", "$importedChild"),
+                "response": {"id": "DRY_RUN"},
+            })
+        state["status"] = "committed"
+        record["status"] = "committed"
+        return
+
+    verification = tx.verify_replacement(
+        client, entry, {"imported": imported, "importedChild": imported_child})
+    record["verification"] = verification
+    state["verification"] = verification
+    tx.save_journal(journal_path, journal)
+    if verification["status"] != "pass":
+        raise tx.AssetFailure("verify", "replacement verification failed", stage="verify")
+
+    for step in deferred:
+        params = substitute(step.get("params", {}), imported, imported_child)
+        _run_step(client, "edit.delete", params, entry, record, state, journal, journal_path)
+    state["status"] = "committed"
+    record["status"] = "committed"
+
+
+def cmd_assets(args: argparse.Namespace, client_factory: Any = None) -> int:
     workdir = Path(args.workdir).expanduser().resolve()
-    plan = load((workdir / args.exec_file).resolve())
-    entries = plan.get("placements", [])
-    results = []
-    errors = []
-    with Client(client_name="figma-to-figcraft-wiring") as client:
-        for entry in entries:
-            record = {"asset": entry.get("asset"), "responses": []}
-            if entry.get("tool") == "sequence":
-                imported = None
-                imported_child = None
-                for step in entry.get("steps", []):
-                    command = step.get("command")
-                    if args.dry_run:
-                        # Record the resolved plan only; never mutate the document.
-                        record["responses"].append({
-                            "command": command,
-                            "params": substitute(step.get("params", {}),
-                                                 "$imported", "$importedChild"),
-                            "response": {"id": "DRY_RUN"},
-                        })
-                        continue
-                    params = substitute(step.get("params", {}), imported, imported_child)
-                    response = client.tool("run_command", {"command": command, "params": params})
-                    if command == "file.import":
-                        imported = response.get("id") if isinstance(response, dict) else response
-                        if not isinstance(imported, int):
-                            raise RuntimeError(f"{entry['asset']}: file.import returned no id: {response}")
-                        node = client.tool("get_node", {"id": imported, "depth": 1})
-                        children = node.get("children") if isinstance(node, dict) else None
-                        imported_child = children[0].get("id") if children else None
-                        if not isinstance(imported_child, int):
-                            raise RuntimeError(f"{entry['asset']}: imported SVG has no child")
-                    record["responses"].append({"command": command, "params": params,
-                                                "response": response})
-            else:
-                params = entry.get("args", {})
-                response = None if args.dry_run else client.tool("run_command", params)
-                record["responses"].append({"command": params.get("command"),
-                                            "params": params.get("params"),
-                                            "response": response or {"id": "DRY_RUN"}})
-            results.append(record)
-    dump(workdir / args.result, {"status": "pass" if not errors else "fail",
-                                 "dryRun": args.dry_run, "results": results, "errors": errors})
-    print(json.dumps({"status": "pass", "dryRun": args.dry_run,
-                      "executed": len(results), "result": str(workdir / args.result)}, indent=2))
-    return 0
+    journal_path = workdir / getattr(args, "journal", "asset-execution-journal.json")
+    result_path = workdir / args.result
+    journal = tx.new_journal(args.exec_file, args.dry_run)
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    try:
+        if not args.dry_run:
+            previous = tx.load_journal(journal_path)
+            if previous and any(item.get("status") == "running"
+                                for item in previous["assets"]):
+                with _asset_client(client_factory) as client:
+                    journal["recoveries"] = tx.recover_interrupted(
+                        client, previous, journal_path)
+        entries = load((workdir / args.exec_file).resolve()).get("placements", [])
+        with _asset_client(client_factory) as client:
+            for entry in entries:
+                state = tx.add_asset(journal, entry)
+                record = {"asset": entry.get("asset"), "responses": [], "status": "running"}
+                try:
+                    _execute_asset(client, entry, args, record, state, journal, journal_path)
+                except Exception as error:  # noqa: BLE001 - one asset never stops the report
+                    classified = tx.error_record(error)
+                    state["error"] = classified
+                    record["error"] = classified
+                    errors.append({"asset": entry.get("asset"), **classified})
+                    try:
+                        tx.apply_compensations(client, state, journal, journal_path)
+                    except Exception as rollback_error:  # noqa: BLE001
+                        errors.append({"asset": entry.get("asset"),
+                                       **tx.error_record(rollback_error, "rollback", "rollback")})
+                    record["status"] = state["status"]
+                state["checkpoint"] = {
+                    "status": state["status"],
+                    "operations": len(state["operations"]),
+                    "createdIds": list(state["createdIds"]),
+                    "at": tx.utc_now(),
+                }
+                tx.save_journal(journal_path, journal)
+                results.append(record)
+    except Exception as error:  # noqa: BLE001 - always persist the final report
+        errors.append(tx.error_record(error, "session", "session"))
+    finally:
+        journal["status"] = tx.final_status(journal, errors)
+        tx.save_journal(journal_path, journal)
+        counts = {
+            status: sum(1 for item in journal["assets"] if item["status"] == status)
+            for status in ("committed", "rolled_back", "rollback_incomplete",
+                           "rollback_failed", "failed")
+        }
+        report = {"status": journal["status"], "dryRun": args.dry_run,
+                  "executed": len(results), "counts": counts,
+                  "results": results, "errors": errors,
+                  "journal": str(journal_path)}
+        tx.save_json(result_path, report)
+        print(json.dumps({"status": journal["status"], "dryRun": args.dry_run,
+                          "executed": len(results), "errors": len(errors),
+                          "counts": counts, "journal": str(journal_path),
+                          "result": str(result_path)}, indent=2))
+    return {"pass": 0, "partial": 2, "fail": 1}[journal["status"]]
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
@@ -364,25 +709,25 @@ def cmd_verify(args: argparse.Namespace) -> int:
         if entry.get("tool") != "sequence":
             continue
         asset_ref = canonical_ref(entry["asset"].split(":", 1)[-1])
-        geometry = source_nodes.get(asset_ref, {}).get("geometry", {})
-        target_x = float(geometry.get("x", 0) or 0)
-        target_y = float(geometry.get("y", 0) or 0)
-        expected_page_x = target_x + (0 if "x" in inferred.get(asset_ref, {}) else args.offset_x)
-        expected_page_y = target_y + (0 if "y" in inferred.get(asset_ref, {}) else args.offset_y)
+        expected_page_x, expected_page_y = root_relative_position(source, asset_ref, inferred)
         if abs(float(entry["pageX"]) - expected_page_x) > 1e-6:
             warnings.append(f"{entry['asset']}: pageX {entry['pageX']} != {expected_page_x}")
         if abs(float(entry["pageY"]) - expected_page_y) > 1e-6:
             warnings.append(f"{entry['asset']}: pageY {entry['pageY']} != {expected_page_y}")
-        # Parent id is resolved during plan generation. Verify relative
-        # arithmetic against the parent's stored geometry when the id map is
-        # available.
+        canonical = entry.get("canonicalGeometry", {})
+        if canonical and (canonical.get("coordinateSpace") != "root-relative"
+                          or abs(float(canonical.get("x", entry["pageX"])) - expected_page_x) > 1e-6
+                          or abs(float(canonical.get("y", entry["pageY"])) - expected_page_y) > 1e-6):
+            warnings.append(f"{entry['asset']}: canonicalGeometry is not root-relative")
+        # Parent id is resolved during plan generation. Compare canonical
+        # root-relative positions, not raw parent-local metadata.
         if args.build_result:
             build_result = load((workdir / args.build_result).resolve())
             reverse = reverse_ids(build_result)
             parent_ref = canonical_ref(reverse.get(entry.get("parent"), "") or "")
-            parent_geometry = source_nodes.get(parent_ref, {}).get("geometry", {})
-            expected_rel_x = target_x - float(parent_geometry.get("x", 0) or 0)
-            expected_rel_y = target_y - float(parent_geometry.get("y", 0) or 0)
+            parent_page_x, parent_page_y = root_relative_position(source, parent_ref, inferred)
+            expected_rel_x = expected_page_x - parent_page_x
+            expected_rel_y = expected_page_y - parent_page_y
             if abs(float(entry["relativeX"]) - expected_rel_x) > 1e-6:
                 warnings.append(f"{entry['asset']}: relativeX {entry['relativeX']} != {expected_rel_x}")
             if abs(float(entry["relativeY"]) - expected_rel_y) > 1e-6:
@@ -411,6 +756,530 @@ def cmd_verify(args: argparse.Namespace) -> int:
     dump(workdir / args.verify_out, report)
     print(json.dumps(report, indent=2))
     return 0 if not warnings else 1
+
+
+def figcraft_geometry_tree(root_id: int | None, ids: list[Any] | None = None) -> dict[str, Any]:
+    """Measured FigCraft geometry per layer, keyed by the Figma ref it was built from.
+
+    Sizes come from the document, never from the build spec: the spec is input
+    geometry, so comparing it with the metadata would only test the arithmetic.
+    """
+    fields = ["id", "name", "type", "width", "height", "x", "y", "absoluteBounds",
+              "layout", "sizing", "constraints", "visible", "codeLinks"]
+    nodes: list[dict[str, Any]] = []
+    with Client(client_name="figma-to-figcraft-wiring-geometry") as client:
+        targets = ids or ([root_id] if root_id is not None else [])
+        if not targets:
+            raise ValueError("geometry needs --root-id, --figma-ref, or --ids")
+        for target in targets:
+            payload = client.tool("get_node", {"id": target, "depth": 60, "fields": fields})
+            node = payload.get("node") if isinstance(payload, dict) else None
+            nodes.append(node if isinstance(node, dict) else payload)
+    return {"nodes": nodes}
+
+
+def geometry_tree_refs(tree: dict[str, Any]) -> dict[str, Any]:
+    """Attach the Figma ref a layer was created from, from its codeLinks or name."""
+    def ref_of(node: dict[str, Any]) -> str | None:
+        for link in node.get("codeLinks") or []:
+            ref = (link or {}).get("figmaRef") or (link or {}).get("ref")
+            if ref:
+                return canonical_ref(ref)
+        return None
+
+    def walk(node: dict[str, Any]) -> None:
+        if not isinstance(node, dict):
+            return
+        ref = ref_of(node)
+        if ref:
+            node["figmaRef"] = ref
+        for child in node.get("children") or []:
+            walk(child)
+
+    for node in tree.get("nodes") or []:
+        walk(node)
+    return tree
+
+
+def flatten_context_refs(tree: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Layers keyed by the Figma ref they were built from. Empty means unmapped.
+
+    Same rule as the validator's flatten_tree, kept here so the wiring can tell
+    "nothing is comparable" apart from "everything compared fine".
+    """
+    flat: dict[str, dict[str, Any]] = {}
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        ref = node.get("figmaRef") or (node.get("figma") or {}).get("ref") \
+            or node.get("nodeRef")
+        if ref is not None:
+            flat.setdefault(str(ref).lstrip("I"), node)
+        for child in node.get("children") or []:
+            walk(child)
+
+    for root in tree.get("nodes") or tree.get("children") or []:
+        walk(root)
+    return flat
+
+
+def replacement_layers(workdir: Path) -> Dict[str, int]:
+    """Placeholder id -> the id of the layer placed in its stead.
+
+    `asset_placer` deletes the placeholder after importing an SVG or placing a
+    raster, so the build's ids point at layers that no longer exist. The
+    execution result records what each replacement became.
+    """
+    path = (workdir / "asset-execution-result.json").resolve()
+    if not path.is_file():
+        return {}
+    try:
+        data = load(path)
+    except (OSError, ValueError):
+        return {}
+    mapping: Dict[str, int] = {}
+    for entry in data.get("results") or []:
+        placeholder = entry.get("placeholder")
+        if placeholder is None:
+            # The execution result names it in the verification checks instead.
+            for check in ((entry.get("verification") or {}).get("checks") or []):
+                if check.get("label") == "placeholder":
+                    placeholder = check.get("id")
+                    break
+        if placeholder is None:
+            continue
+        for step in entry.get("responses") or []:
+            response = step.get("response") or {}
+            new_id = response.get("id")
+            if isinstance(new_id, int) and new_id != placeholder:
+                mapping[str(placeholder)] = new_id
+                break
+    return mapping
+
+
+def measure_layers(ids: list[int], chunk: int = 40,
+                   with_axes: bool = False) -> Dict[int, Dict[str, Any]]:
+    """Width/height of the named layers, read from the document in batches.
+
+    `with_axes` also returns the layer's origin in the root's coordinate space,
+    which is what a position comparison needs: `absoluteBounds` is a page
+    coordinate and `x`/`y` are already relative to the parent, so neither one
+    alone can be subtracted from a Figma absolute box.
+
+    The origin is summed from the ancestor chain instead. `x`/`y` are exact and
+    always present, while `absolute` is not a field `get_node` answers at all.
+    """
+    sizes: Dict[int, Dict[str, Any]] = {}
+    fields = ["id", "name", "type", "width", "height", "x", "y", "absoluteBounds"]
+    if with_axes:
+        fields += ["absolute", "textAutoResize"]
+    prose: set[int] = set()
+    with Client(client_name="figma-to-figcraft-wiring-fixture") as client:
+        for start in range(0, len(ids), chunk):
+            batch = ids[start:start + chunk]
+            for layer_id in batch:
+                try:
+                    payload = client.tool("get_node", {"id": layer_id, "depth": 0,
+                                                       "fields": fields})
+                except Exception:  # noqa: BLE001 - a deleted layer is simply unmeasured
+                    continue
+                node = payload.get("node") if isinstance(payload, dict) else None
+                node = node if isinstance(node, dict) else (
+                    payload if isinstance(payload, dict) else {})
+
+                width, height = node.get("width"), node.get("height")
+                bounds = node.get("absoluteBounds") if isinstance(
+                    node.get("absoluteBounds"), dict) else {}
+                sizes[int(layer_id)] = {
+                    "width": width if width is not None else bounds.get("width"),
+                    "height": height if height is not None else bounds.get("height"),
+                    "x": node.get("x"), "y": node.get("y"),
+                }
+                if with_axes:
+                    # `get_node` has no `absolute` field: it answers null even
+                    # when asked for, so `absoluteBounds` was the only origin
+                    # available and it moves with the page. Keep it as evidence
+                    # and derive the root-space origin from `x`/`y` instead.
+                    absolute = node.get("absolute") if isinstance(
+                        node.get("absolute"), dict) else {}
+                    sizes[int(layer_id)]["rootX"] = absolute.get("x", bounds.get("x"))
+                    sizes[int(layer_id)]["rootY"] = absolute.get("y", bounds.get("y"))
+                    # Only an auto axis is content-driven; a fixed one is a
+                    # layout claim and must be compared like any box.
+                    resize = str(node.get("textAutoResize") or "").upper()
+                    sizes[int(layer_id)]["grows"] = (
+                        "height" if resize in ("HEIGHT", "WIDTH_AND_HEIGHT") else
+                        "width" if resize == "WIDTH" else None)
+                    if resize:
+                        prose.add(int(layer_id))
+    # A text layer is the one box whose height is decided by its content, so a
+    # height difference cannot be called a fault without reading the glyphs.
+    # The content lives in `characters`, which is not a `get_node` field; the
+    # reading is done below and stays separate from the box measurement.
+    if prose:
+        for layer_id, measured_text in read_text_layers(sorted(prose)).items():
+            if layer_id in sizes:
+                sizes[layer_id].update(measured_text)
+    return sizes
+
+
+def read_text_layers(ids: list[int], chunk: int = 20) -> Dict[int, Dict[str, Any]]:
+    """Read the glyphs of the named text layers, then let go of them.
+
+    Content is only needed long enough to count lines and characters, which is
+    how a text box is told apart from a replaced one.
+    """
+    readings: Dict[int, Dict[str, Any]] = {}
+    with Client(client_name="figma-to-figcraft-wiring-text") as client:
+        for start in range(0, len(ids), chunk):
+            for layer_id in ids[start:start + chunk]:
+                try:
+                    payload = client.tool("get_node", {
+                        "id": layer_id, "depth": 0,
+                        "fields": ["id", "characters", "fontSize", "lineHeight"]})
+                except Exception:  # noqa: BLE001 - unreadable content is not a failure
+                    continue
+                node = payload.get("node") if isinstance(payload, dict) else None
+                node = node if isinstance(node, dict) else (
+                    payload if isinstance(payload, dict) else {})
+                if node.get("characters") is None:
+                    continue
+                lines = str(node["characters"]).splitlines() or [""]
+                readings[int(layer_id)] = {
+                    "lines": len(lines),
+                    "characters": str(node["characters"]),
+                    "expectedHeight": len(lines) * number_or_none(node.get("lineHeight")),
+                }
+    return readings
+
+
+def number_or_none(value: Any) -> Any:
+    try:
+        return float(str(value).strip().rstrip("px"))
+    except (TypeError, ValueError):
+        return None
+
+
+def root_space_sizes(sizes: Dict[int, Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
+    """Put each measured layer's origin in its root's space.
+
+    `get_node` has no `absolute` field (it answers null whatever is asked for)
+    and no `parent` field, so a layer's own `x`/`y` cannot be summed up a chain
+    either. `absoluteBounds` is the only origin a measurement offers, and it is
+    in page coordinates, so the page offset has to be removed once, from the
+    same point for every layer.
+
+    The outermost measured layer is that point: the root frame is the top of a
+    top-down tree, so its `absoluteBounds` is the page offset itself. Taking
+    the minimum over all layers instead would let a nested layer with a
+    negative inset move the baseline, which reads as a phantom (-8, -12) shift
+    on every child of a replaced asset.
+    """
+    points = [value for value in sizes.values()
+              if value.get("rootX") is not None and value.get("rootY") is not None]
+    if not points:
+        return sizes
+    origin = min(points, key=lambda value: (value.get("depth") or 0,
+                                            value["rootX"], value["rootY"]))
+    origin_x, origin_y = origin["rootX"], origin["rootY"]
+    shifted: Dict[int, Dict[str, Any]] = {}
+    for layer_id, value in sizes.items():
+        entry = dict(value)
+        if entry.get("rootX") is not None:
+            entry["x"] = entry["rootX"] - origin_x
+        if entry.get("rootY") is not None:
+            entry["y"] = entry["rootY"] - origin_y
+        shifted[layer_id] = entry
+    return shifted
+
+
+def layer_sizes(tree: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Measured width/height per FigCraft layer id, at any depth."""
+    sizes: Dict[str, Dict[str, Any]] = {}
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        width, height = node.get("width"), node.get("height")
+        bounds = node.get("absoluteBounds") if isinstance(node.get("absoluteBounds"), dict) else {}
+        if width is None:
+            width = bounds.get("width")
+        if height is None:
+            height = bounds.get("height")
+        if node.get("id") is not None:
+            sizes[str(node["id"])] = {"width": width, "height": height}
+        for child in node.get("children") or []:
+            walk(child)
+
+    for root in tree.get("nodes") or []:
+        walk(root)
+    return sizes
+
+
+def load_fixture(path: Optional[Path]) -> Dict[str, int]:
+    """Read a Figma ref -> FigCraft layer id mapping.
+
+    A document built before `codeLinks` existed carries no back-reference, so
+    nothing in it points at the spec that made it. A fixture supplies that
+    mapping once, and the geometry pass stays a real measurement instead of
+    degrading to comparing the spec with itself.
+    """
+    if path is None:
+        return {}
+    resolved = path.resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"--fixture {resolved} does not exist")
+    data = load(resolved)
+    # build-direct-result.json records the mapping FigCraft itself never keeps:
+    # {"ids": {"<figmaRef>": <layerId>}}. A flat map works too.
+    nodes = data.get("ids") if isinstance(data, dict) else None
+    if not isinstance(nodes, dict):
+        nodes = data.get("nodes") if isinstance(data, dict) else data
+    if isinstance(nodes, list):
+        # A measured tree lists layers (`{"id": 5, "figmaRef": "1:2", ...}`),
+        # which is the output this command writes beside the report. Reading it
+        # back is how a second run reuses a fixture instead of re-measuring.
+        nodes = {str(item.get("figmaRef") or item.get("name")): item.get("id")
+                 for item in nodes
+                 if isinstance(item, dict) and item.get("id") is not None
+                 and (item.get("figmaRef") or item.get("name"))}
+    if not isinstance(nodes, dict):
+        nodes = data
+    mapping: Dict[str, int] = {}
+    items = nodes.items() if isinstance(nodes, dict) else []
+    for ref, value in items:
+        if isinstance(value, dict):
+            value = value.get("figcraftId") or value.get("id")
+        try:
+            mapping[str(ref).lstrip("I")] = int(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"--fixture: {ref} does not map to a layer id") from None
+    if not mapping:
+        raise ValueError(f"--fixture {resolved} holds no ref -> id mapping")
+    return mapping
+
+
+def cmd_geometry(args: argparse.Namespace) -> int:
+    """Geometry IR plus the aspect-ratio distortion report."""
+    workdir = Path(args.workdir).expanduser().resolve()
+    scan_path = (workdir / args.scan).resolve()
+    if not scan_path.is_file():
+        print(json.dumps({"status": "fail", "error": f"missing scan {scan_path}"}, indent=2))
+        return 1
+    scan = load(scan_path)
+    metadata = run_script(GEOMETRY_ANALYZER, [
+        "--scan", scan_path,
+        "--figma-map", (workdir / args.figma_map).resolve(),
+        "--assets", (workdir / args.assets).resolve(),
+        "--out", (workdir / args.metadata_out).resolve(),
+    ], check=False)
+    if metadata["code"]:
+        print(json.dumps({"status": "fail", "step": "geometry_analyzer",
+                          "output": metadata["output"][-2000:]}, indent=2))
+        return 1
+
+    tree: dict[str, Any] = {}
+    notes: list[str] = []
+    # A fixture names the layers one by one, so the cached tree cannot answer
+    # for them; read only those ids and graft them onto the stored tree.
+    fixture_path = getattr(args, "fixture", None)
+    if fixture_path is not None:
+        # Every other path here is workdir-relative; a bare filename must not
+        # silently resolve against wherever the command was typed.
+        candidate = Path(fixture_path).expanduser()
+        if not candidate.is_absolute() and (workdir / candidate).is_file():
+            fixture_path = workdir / candidate
+    fixture = load_fixture(fixture_path)
+    if fixture:
+        notes.append(f"fixture-mapping: {len(fixture)} refs supplied by --fixture")
+        tree = {"nodes": [{"id": layer_id, "name": ref, "figmaRef": ref}
+                          for ref, layer_id in fixture.items()]}
+        # A mapping alone is not a measurement: read the sizes off the very
+        # layers it names, or the comparison would have nothing to compare.
+        # Measure each mapped layer by id. Its own box is the evidence; walking
+        # its subtree would bury the layer we asked about under its children.
+        # An asset placeholder is deleted once its real layer is in place, so
+        # its id is gone by design. Follow the asset to the layer it became
+        # instead of reporting the node unmeasured. Both sets are measured in
+        # one call: the root-space baseline is the outermost of everything
+        # measured, and a second, smaller call would take a *different* layer as
+        # its baseline and shift its own results against the first.
+        replaced = replacement_layers(workdir)
+        extra = [new_id for new_id in replaced.values()
+                 if new_id not in set(fixture.values())]
+        wanted = sorted(set(fixture.values()) | set(extra))
+        sizes = root_space_sizes(measure_layers(wanted, with_axes=True))
+        for node in tree["nodes"]:
+            hit = sizes.get(int(node["id"]))
+            if not hit:
+                new_id = replaced.get(str(node["id"]))
+                if new_id is not None:
+                    node["id"] = new_id
+                    hit = sizes.get(int(new_id))
+            if not hit:
+                continue
+            for key in ("width", "height", "x", "y"):
+                if hit.get(key) is not None:
+                    node[key] = hit[key]
+            for key in ("grows", "lines", "characters", "expectedHeight"):
+                # Carried so the layout pass can tell a content-driven text box
+                # from a wrong one instead of flagging both.
+                if hit.get(key) is not None:
+                    node[key] = hit[key]
+
+        notes.append(f"fixture-measured: {sum(1 for n in tree['nodes'] if n.get('width') is not None)}"
+                     f" of {len(fixture)} layers read back from FigCraft")
+    if not args.no_document and not fixture:
+        stored = (workdir / args.figcraft_context).resolve()
+        if args.refresh or not stored.is_file():
+            try:
+                tree = geometry_tree_refs(figcraft_geometry_tree(args.root_id, args.ids))
+                dump(stored, tree)
+            except Exception as error:  # noqa: BLE001 - fall back to the build spec
+                notes.append(f"figcraft-context-failed: {error}")
+        else:
+            tree = load(stored)
+    elif args.no_document and not fixture:
+        notes.append("no-figcraft-context: --no-document asked for spec-only comparison")
+    document_requested = bool(fixture) or (not args.no_document
+                                           and bool(args.root_id or args.ids))
+
+    # A document was asked for, so measuring it is the whole point. Sizes that
+    # silently fall back to the build spec compare input with input and pass
+    # for the wrong reason; refuse instead of reporting a meaningless pass.
+    linked = len(flatten_context_refs(tree))
+    # A stored fixture is a measurement, not a mapping: its `nodes` are layers,
+    # so it identifies as well as the tree it came from. Reading only the
+    # mapping short-circuited a valid fixture to "nothing mapped".
+    if fixture:
+        linked = max(linked, len(fixture))
+    if document_requested and not linked:
+        result = {
+            "status": "fail",
+            "error": "no-layer-mapped-to-a-figma-ref",
+            "detail": ("the FigCraft document answered but no layer carried a "
+                       "figmaRef, so nothing can be compared. Rebuild the mapping "
+                       "with build_direct.py (writes build-direct-result.json) or "
+                       "pass --no-document to ask for a spec-only comparison."),
+            "notes": notes,
+        }
+        dump(workdir / args.geometry_out, result)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 1
+
+    spec_path = (workdir / args.build_spec).resolve()
+    command = ["--metadata", str((workdir / args.metadata_out).resolve()),
+               "--build-result", str((workdir / args.build_result).resolve()),
+               "--out", str((workdir / args.report_out).resolve()),
+               "--top", str(args.top)]
+    if spec_path.is_file():
+        command += ["--build-spec", str(spec_path)]
+    if fixture:
+        # The validator needs the measured tree, not the mapping it came from.
+        # Write it next to the report so a run can be inspected afterwards.
+        measured_path = workdir / "figcraft-context-fixture.json"
+        dump(measured_path, tree)
+        command += ["--figcraft-context", str(measured_path.resolve())]
+    elif tree:
+        command += ["--figcraft-context", str((workdir / args.figcraft_context).resolve())]
+    if args.strict:
+        command.append("--strict")
+    validated = run_script(ASPECT_RATIO_VALIDATOR, command, check=False)
+    report_path = (workdir / args.report_out).resolve()
+    report = load(report_path) if report_path.is_file() else {}
+    summary = report.get("summary") or {}
+
+    # Position is the other half of geometry: a node can keep its shape and
+    # still be in the wrong place. It runs on the same measured tree, so it
+    # costs no extra document reads.
+    layout_report: dict[str, Any] = {}
+    layout_summary: dict[str, Any] = {}
+    context_path = None
+    if fixture:
+        context_path = workdir / "figcraft-context-fixture.json"
+    elif tree:
+        context_path = workdir / args.figcraft_context
+    if context_path is not None and context_path.is_file() \
+            and not getattr(args, "no_layout", False):
+        layout_out = workdir / args.layout_out
+        laid_out = run_script(LAYOUT_VALIDATOR, [
+            "--metadata", str((workdir / args.metadata_out).resolve()),
+            "--figcraft-context", str(context_path.resolve()),
+            "--out", str(layout_out.resolve()),
+            "--top", str(args.top),
+        ], check=False)
+        if laid_out["code"]:
+            notes.append("layout-validator-failed: " + laid_out["output"][-800:])
+        elif layout_out.is_file():
+            layout_report = load(layout_out)
+            layout_summary = layout_report.get("summary") or {}
+            notes.extend(layout_report.get("warnings") or [])
+
+    repair = None
+    if getattr(args, "repair", False) or getattr(args, "repair_dry_run", False):
+        repair = plan_repair(args, workdir, report_path,
+                            dry_run=bool(getattr(args, "repair_dry_run", False))
+                            or not getattr(args, "repair", False))
+    # A build is only valid if every element kept its shape *and* its place.
+    verdicts = [summary.get("verdict", "fail")]
+    if layout_summary:
+        verdicts.append(layout_summary.get("verdict", "fail"))
+    result = {
+        "status": "pass" if all(item == "pass" for item in verdicts) else "fail",
+        "metadata": str((workdir / args.metadata_out).resolve()),
+        "report": str(report_path),
+        "summary": summary,
+        "layout": {
+            "report": str((workdir / args.layout_out).resolve()) if layout_summary else None,
+            "summary": layout_summary,
+            "worst": (layout_report.get("summary") or {}).get("worst") or [],
+        },
+        "notes": notes + list(report.get("warnings") or []),
+        "validatorExit": validated["code"],
+        "evidence": {
+            "requestedDocument": document_requested,
+            "layersMappedToFigma": linked,
+            "source": "figcraft-document" if linked else "build-spec",
+        },
+    }
+    if repair is not None:
+        result["repair"] = repair
+    dump(workdir / args.geometry_out, result)
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result["status"] == "pass" or not args.strict else 1
+
+
+def plan_repair(args: argparse.Namespace, workdir: Path, report_path: Path,
+                dry_run: bool) -> dict[str, Any]:
+    """Correct the build spec from the distortion report. Never touches FigCraft."""
+    spec_path = (workdir / args.build_spec).resolve()
+    if not spec_path.is_file():
+        return {"status": "fail", "error": f"missing spec {spec_path}"}
+    # The repaired spec is a sibling of the spec it was derived from: writing
+    # in place would be overwritten by the next `prepare`.
+    spec_out = (workdir / args.repair_spec_out).resolve()
+    command = ["--report", str(report_path), "--spec", str(spec_path),
+               "--plan-out", str((workdir / args.repair_plan).resolve()),
+               "--journal-out", str((workdir / args.repair_journal).resolve()),
+               "--spec-out", str(spec_out),
+               "--tolerance", str(args.repair_tolerance),
+               "--headroom", str(args.repair_headroom)]
+    if dry_run:
+        command.append("--dry-run")
+    result = run_script(ASPECT_RATIO_REPAIR, command, check=False)
+    plan_path = (workdir / args.repair_plan).resolve()
+    plan = load(plan_path) if plan_path.is_file() else {}
+    return {"status": plan.get("status", "fail"),
+            "summary": plan.get("summary") or {},
+            "dryRun": dry_run,
+            "applied": result["code"] == 0 and not dry_run,
+            "plan": str(plan_path),
+            "journal": str((workdir / args.repair_journal).resolve()),
+            "spec": str(spec_path),
+            "repairedSpec": str(spec_out) if not dry_run else None,
+            "rerun": [f"build --spec {Path(args.repair_spec_out).name} --root-id <parentId>",
+                      "geometry --refresh --strict"]}
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -581,6 +1450,12 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         execution = load(workdir / "asset-execution-result.json")
         verification = load(workdir / "verify-wiring.json")
+        build_errors = [str(item) for item in (build_result.get("errors") or [])]
+        if build_errors:
+            # A layer the document put somewhere else, or refused, is a wrong
+            # drawing even when every other step reported pass.
+            raise RuntimeError(f"build placed {len(build_errors)} layer(s) wrong: "
+                               f"{build_errors[:3]}")
         comparisons = []
         for item in verification.get("comparisons", []):
             result = item.get("result", {})
@@ -611,101 +1486,3 @@ def cmd_run(args: argparse.Namespace) -> int:
                           "report": str(workdir / "port-run.json")}, indent=2,
                          ensure_ascii=False))
         return 1
-
-
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="command", required=True)
-
-    def common(subparser: argparse.ArgumentParser, offset: bool = False) -> None:
-        subparser.add_argument("--workdir", required=True)
-        if offset:
-            subparser.add_argument("--offset-x", type=float, default=0.0)
-            subparser.add_argument("--offset-y", type=float, default=0.0)
-        subparser.add_argument("--source-spec", default=DEFAULT_SOURCE_SPEC)
-        subparser.add_argument("--spec-out", default="build-spec.json")
-        subparser.add_argument("--layout-filter", default="layout-filter.json")
-
-    prep = sub.add_parser("prepare", help="write offset spec and dry-run the build")
-    common(prep, offset=True)
-    prep.add_argument("--layout-offset", default="layout-offset.json")
-    prep.set_defaults(func=cmd_prepare)
-
-    build = sub.add_parser("build", help="apply the precomputed spec")
-    common(build)
-    build.add_argument("--root-id", required=True, type=int)
-    build.set_defaults(func=cmd_build)
-
-    plan = sub.add_parser("plan", help="precompute asset placement JSON")
-    common(plan, offset=True)
-    plan.add_argument("--plan", default="figcraft-plan.json")
-    plan.add_argument("--build-result", default="build-direct-result.json")
-    plan.add_argument("--asset-map", default="asset-map.json")
-    plan.add_argument("--layout-offset", default="layout-offset.json")
-    plan.add_argument("--mode", choices=("fill", "fit", "crop", "tile"), default="fit")
-    plan.add_argument("--plan-out", default="asset-placement-ready.json")
-    plan.add_argument("--exec-out", default="asset-execution-plan.json")
-    plan.add_argument("--allow-unreferenced-skips", action="store_true",
-                      help="treat failed assets unused by the emitted plan as warnings")
-    plan.set_defaults(func=cmd_plan)
-
-    assets = sub.add_parser("assets", help="execute the precomputed JSON plan")
-    assets.add_argument("--workdir", required=True)
-    assets.add_argument("--exec-file", default="asset-execution-plan.json")
-    assets.add_argument("--result", default="asset-execution-result.json")
-    assets.add_argument("--dry-run", action="store_true")
-    assets.set_defaults(func=cmd_assets)
-
-    verify = sub.add_parser("verify", help="check JSON arithmetic and compare captures")
-    common(verify, offset=True)
-    verify.add_argument("--exec-file", default="asset-execution-plan.json")
-    verify.add_argument("--layout-offset", default="layout-offset.json")
-    verify.add_argument("--build-result", default="build-direct-result.json")
-    verify.add_argument("--compare-image", action="append")
-    verify.add_argument("--root-id", type=int)
-    verify.add_argument("--tolerance", type=float, default=24)
-    verify.add_argument("--verify-out", default="verify-wiring.json")
-    verify.set_defaults(func=cmd_verify)
-
-    run = sub.add_parser(
-        "run",
-        help="one-shot port: acquire, scan, emit, build, place, export and verify",
-        description="Run the complete compact port flow. Every coordinate is "
-                    "precomputed into JSON before any FigCraft mutation.",
-    )
-    run.add_argument("--workdir", required=True)
-    run.add_argument("--file-key", required=True)
-    run.add_argument("--node-id", required=True)
-    run.add_argument("--figcraft-page-id", type=int,
-                     help="default: current FigCraft page from inspect_document")
-    run.add_argument("--offset-x", type=float, default=0.0)
-    run.add_argument("--offset-y", type=float, default=0.0)
-    run.add_argument("--session-id",
-                     help="optional Figma session; retried fresh if acquisition fails")
-    run.add_argument("--page-id", type=int,
-                     help="known Figma page id, skips the page search")
-    run.add_argument("--lookup-workers", type=int, default=8,
-                     help="parallel Figma page metadata lookups (default 8)")
-    run.add_argument("--refresh-page-cache", action="store_true",
-                     help="ignore cached page lookup report")
-    run.add_argument("--layout-refs", default="",
-                     help="comma-separated Figma ref prefixes allowed to keep auto layout")
-    run.add_argument("--description", default="DFS scan for FigCraft port")
-    run.add_argument("--density", type=float, default=0.8)
-    run.add_argument("--target-width", type=float, default=1280)
-    run.set_defaults(func=cmd_run)
-    return p
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
-    try:
-        return args.func(args)
-    except (FileNotFoundError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
-        print(json.dumps({"status": "fail", "error": str(error)}, indent=2))
-        return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

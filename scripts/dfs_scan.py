@@ -97,6 +97,24 @@ def normalize_jsx_text(raw: str) -> str:
     return re.sub(r"[ \t\r\n\f\v]+", " ", value).strip()
 
 
+def run_text(raw: str) -> str:
+    """Text of a run as rendered, keeping the spaces at its own edges.
+
+    `{`pilih `}` renders `pilih `, trailing space included; the paragraph that
+    ends up owning this run needs it, so it must not be stripped here.
+    """
+    value = normalize_jsx_text(raw)
+    if not value:
+        return value
+    inner = raw
+    template = re.search(r"\{`(.*)`\}", inner, flags=re.S)
+    if template:
+        rendered = decode_js_escapes(template.group(1))
+        collapsed = re.sub(r"[ \t\r\n\f\v]+", " ", rendered)
+        return collapsed
+    return value
+
+
 def canonical_ref(value: object) -> str:
     text = str(value or "")
     match = VIRTUAL_ID.match(text)
@@ -302,6 +320,223 @@ def parse_attributes(raw: str) -> dict[str, str]:
     return attrs
 
 
+ACTIVE = "active"
+INACTIVE = "inactive"
+UNKNOWN = "unknown"
+PROP_DEFAULT_RE = re.compile(
+    r"\b([A-Za-z_$][\w$]*)\s*=\s*"
+    r"(true|false|null|undefined|-?\d+(?:\.\d+)?|'[^']*'|\"[^\"]*\"|`[^`]*`)"
+)
+COMPARISON_RE = re.compile(
+    r"([\w.$]+)\s*(===|!==|==|!=|>=|<=|>|<)\s*"
+    r"([\w.$]+|'[^']*'|\"[^\"]*\"|`[^`]*`|-?\d+(?:\.\d+)?)"
+)
+
+
+def _matching_close(text: str, start: int, opening: str, closing: str) -> int:
+    depth = 0
+    quote = ""
+    index = start
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "'\"`":
+            quote = char
+        elif char == opening:
+            depth += 1
+        elif char == closing:
+            depth -= 1
+            if depth == 0:
+                return index
+        index += 1
+    return -1
+
+
+def _find_top_level(text: str, token: str, start: int = 0) -> int:
+    depth = 0
+    quote = ""
+    index = start
+    while index < len(text):
+        char = text[index]
+        if quote:
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in "'\"`":
+            quote = char
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif depth == 0 and text.startswith(token, index):
+            return index
+        index += 1
+    return -1
+
+
+def _split_top_level(text: str, token: str) -> list[str]:
+    parts: list[str] = []
+    position = 0
+    while True:
+        index = _find_top_level(text, token, position)
+        if index < 0:
+            parts.append(text[position:])
+            return parts
+        parts.append(text[position:index])
+        position = index + len(token)
+
+
+def _strip_outer_parens(text: str) -> str:
+    while text.startswith("("):
+        close = _matching_close(text, 0, "(", ")")
+        if close != len(text) - 1:
+            break
+        text = text[1:-1].strip()
+    return text
+
+
+def literal_state(text: str) -> str:
+    value = text.strip()
+    if value == "true":
+        return ACTIVE
+    if value in {"false", "null", "undefined", "0", "''", '""', "``"}:
+        return INACTIVE
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", value):
+        return ACTIVE if float(value) != 0 else INACTIVE
+    if re.fullmatch(r"'[^']+'|\"[^\"]+\"|`[^`]+`", value):
+        return ACTIVE
+    return UNKNOWN
+
+
+def invert_state(state: str) -> str:
+    if state == ACTIVE:
+        return INACTIVE
+    if state == INACTIVE:
+        return ACTIVE
+    return UNKNOWN
+
+
+def component_defaults(header: str) -> dict[str, str]:
+    defaults: dict[str, str] = {}
+    for match in PROP_DEFAULT_RE.finditer(header):
+        defaults[match.group(1)] = literal_state(match.group(2))
+    return defaults
+
+
+def function_header(source: str, start: int, end: int) -> str:
+    brace = source.find(") {", start)
+    if not 0 <= brace < end:
+        brace = source.find("=> {", start)
+    if not 0 <= brace < end:
+        brace = source.find("{", start)
+    return source[start:brace if 0 <= brace < end else end]
+
+
+def _atom_state(text: str, values: dict[str, str]) -> str:
+    atom = text.strip()
+    if atom.startswith("props."):
+        atom = atom[6:]
+    if atom in values:
+        return values[atom]
+    return literal_state(atom)
+
+
+def expression_state(expr: str, values: dict[str, str]) -> str:
+    text = _strip_outer_parens(expr.strip())
+    if text.startswith("!"):
+        return invert_state(expression_state(text[1:], values))
+    operands = _split_top_level(text, "&&")
+    if len(operands) > 1:
+        states = [expression_state(item, values) for item in operands]
+        if INACTIVE in states:
+            return INACTIVE
+        if UNKNOWN in states:
+            return UNKNOWN
+        return ACTIVE
+    operands = _split_top_level(text, "||")
+    if len(operands) > 1:
+        states = [expression_state(item, values) for item in operands]
+        if ACTIVE in states:
+            return ACTIVE
+        if UNKNOWN in states:
+            return UNKNOWN
+        return INACTIVE
+    question = _find_top_level(text, "?")
+    if question >= 0:
+        colon = _find_top_level(text, ":", question + 1)
+        if colon >= 0:
+            condition = expression_state(text[:question], values)
+            if condition == ACTIVE:
+                return expression_state(text[question + 1:colon], values)
+            if condition == INACTIVE:
+                return expression_state(text[colon + 1:], values)
+            consequent = expression_state(text[question + 1:colon], values)
+            alternative = expression_state(text[colon + 1:], values)
+            if consequent == INACTIVE and alternative == INACTIVE:
+                return INACTIVE
+            return UNKNOWN
+    comparison = COMPARISON_RE.fullmatch(text)
+    if comparison:
+        operator = comparison.group(2)
+        if operator not in {"===", "==", "!==", "!="}:
+            return UNKNOWN
+        left = _atom_state(comparison.group(1), values)
+        right = _atom_state(comparison.group(3), values)
+        if left == UNKNOWN or right == UNKNOWN:
+            return UNKNOWN
+        equal = left == right
+        result = equal if operator in {"===", "=="} else not equal
+        return ACTIVE if result else INACTIVE
+    return _atom_state(text, values)
+
+
+def conditional_hidden_ranges(source: str, values: dict[str, str]) -> list[tuple[int, int]]:
+    hidden: list[tuple[int, int]] = []
+
+    def walk(text: str, offset: int) -> None:
+        index = 0
+        while index < len(text):
+            if text[index] != "{":
+                index += 1
+                continue
+            close = _matching_close(text, index, "{", "}")
+            if close < 0:
+                return
+            inner = text[index + 1:close]
+            question = _find_top_level(inner, "?")
+            colon = _find_top_level(inner, ":", question + 1) if question >= 0 else -1
+            if question >= 0 and colon >= 0:
+                condition = expression_state(inner[:question], values)
+                consequent = (offset + index + question + 2, offset + index + 1 + colon)
+                alternative = (offset + index + colon + 2, offset + close)
+                if condition == INACTIVE:
+                    hidden.append(consequent)
+                elif condition == ACTIVE:
+                    hidden.append(alternative)
+                walk(inner[:question], offset + index + 1)
+                walk(inner[question + 1:colon], consequent[0])
+                walk(inner[colon + 1:], alternative[0])
+            else:
+                if expression_state(inner, values) == INACTIVE:
+                    hidden.append((offset + index + 1, offset + close))
+                walk(inner, offset + index + 1)
+            index = close + 1
+
+    walk(source, 0)
+    return hidden
+
+
 def parse_component_assets(source: str) -> dict[str, list[str]]:
     result: dict[str, list[str]] = {}
     for match in FUNC_RE.finditer(source):
@@ -310,8 +545,12 @@ def parse_component_assets(source: str) -> dict[str, list[str]]:
         next_func = FUNC_RE.search(source, start)
         end = next_func.start() if next_func else len(source)
         block = source[start:end]
+        values = component_defaults(function_header(source, start, end))
+        hidden = conditional_hidden_ranges(block, values)
         assets: list[str] = []
         for tag in TAG_RE.finditer(block):
+            if any(begin <= tag.start() < finish for begin, finish in hidden):
+                continue
             attrs = parse_attributes(tag.group(3))
             src = attrs.get("src", "")
             var = re.fullmatch(r"\{([A-Za-z_$][\w$]*)\}", src)
@@ -325,6 +564,10 @@ def parse_component_assets(source: str) -> dict[str, list[str]]:
 def parse_jsx(source: str, component_assets: dict[str, list[str]]) -> list[dict[str, Any]]:
     export = re.search(r"export\s+default\s+function", source)
     rendered = source[export.start():] if export else source
+    root_func = FUNC_RE.search(rendered)
+    root_values = component_defaults(
+        function_header(rendered, root_func.end(), len(rendered))) if root_func else {}
+    hidden = conditional_hidden_ranges(rendered, root_values)
     nodes: list[dict[str, Any]] = []
     stack: list[dict[str, Any]] = []
     ordinal = 0
@@ -336,6 +579,8 @@ def parse_jsx(source: str, component_assets: dict[str, list[str]]) -> list[dict[
         return None
 
     for match in TAG_RE.finditer(rendered):
+        if any(begin <= match.start() < finish for begin, finish in hidden):
+            continue
         closing, tag, attr_raw, self_closing = match.groups()
         if closing:
             target = tag
@@ -346,6 +591,7 @@ def parse_jsx(source: str, component_assets: dict[str, list[str]]) -> list[dict[
                     if not opened["childCount"]:
                         opened["rawText"] = unescape(inner)
                         opened["text"] = normalize_jsx_text(inner)
+                        opened["edgeText"] = run_text(inner)
                     del stack[index:]
                     break
             continue
@@ -392,6 +638,176 @@ def parse_jsx(source: str, component_assets: dict[str, list[str]]) -> list[dict[
         if not is_void:
             stack.append(node)
     return nodes
+
+
+# ---------------------------------------------------------------------------
+# Inline markup inside a text node
+# ---------------------------------------------------------------------------
+# A paragraph like `<p>Shown from <b>tomorrow</b>.</p>` keeps its copy in span
+# children, and each span carries classes that only make sense inside the
+# paragraph. Figma paints one text layer there, not three, so the paragraph
+# owns the copy and the span classes only fill the gaps the paragraph left.
+SIMPLY_BOLD_WEIGHT_RE = re.compile(r"\bfont-(?:bold|semibold|extrabold|black)\b")
+
+
+def _tailwind_length(value: str) -> float | None:
+    number = re.fullmatch(r"(-?\d*\.?\d+)(px|rem|em)?", value.strip())
+    if not number:
+        return None
+    amount = float(number.group(1))
+    return amount * 16 if number.group(2) in ("rem", "em") else amount
+
+
+def inline_text_style(classes: list[str]) -> dict[str, Any]:
+    """The typography a class list states outright, in payload names."""
+    style: dict[str, Any] = {}
+    for token in classes:
+        if token.startswith("text-[") and token.endswith("]"):
+            inner = token[len("text-["):-1]
+            size = re.fullmatch(r"length:(-?[\d.]+(?:px|rem|em)?)", inner)
+            color = re.fullmatch(r"color:(#(?:[0-9a-fA-F]{3,8})|var\([^)]*\))", inner)
+            if size:
+                value = _tailwind_length(size.group(1))
+                if value:
+                    style["fontSize"] = value
+            elif color and color.group(1).startswith("#"):
+                style["color"] = color.group(1)
+            elif _tailwind_length(inner):
+                style["fontSize"] = _tailwind_length(inner)
+            continue
+        leading = re.fullmatch(r"leading-(?:\[(.*)\]|([\w./-]+))", token)
+        if leading:
+            raw = leading.group(1) if leading.group(1) is not None else leading.group(2)
+            custom = re.fullmatch(r"var\([^,]+,\s*(.*)\)", raw)
+            value = _tailwind_length(custom.group(1) if custom else raw)
+            if value:
+                style["lineHeight"] = value
+            continue
+        family = re.search(r"family-name:var\([^,]+,\s*'?([^',)]+)", token)
+        if family:
+            name, _, variant = family.group(1).replace("_", " ").partition(":")
+            style["fontFamily"] = name
+            if variant:
+                style["fontStyle"] = variant
+            continue
+        weight = re.fullmatch(r"font-\[var\([^,]+,(\d+)\)\]", token)
+        if weight:
+            style["fontWeight"] = int(weight.group(1))
+            continue
+        if "not-italic" in token:
+            style["fontStyle"] = "normal"
+            continue
+        if "italic" in token:
+            style["fontStyle"] = "Italic"
+            continue
+        if token in ("font-normal", "font-light", "font-thin", "font-extralight"):
+            style["fontWeight"] = 400
+            continue
+        if SIMPLY_BOLD_WEIGHT_RE.search(token) or token == "font-bold":
+            style["fontWeight"] = 700
+    if "fontWeight" not in style and style.get("fontStyle") not in (None, "normal"):
+        style["fontWeight"] = 500
+    return style
+
+
+INLINE_TAGS = ("span", "b", "strong", "i", "em", "u", "small", "br")
+PARAGRAPH_TAGS = ("p", "span", "a", "h1", "h2", "h3", "h4", "h5", "h6", "label", "li")
+METADATA_ID_RE = re.compile(r'<(?:frame|text|vector|line|rectangle|ellipse|polygon|star|slice|section|component|instance)\s+id="([^"]+)"')
+
+
+def collapse_inline_text(nodes: list[dict[str, Any]], metadata_ids: set[str] | None = None) -> None:
+    """Fold the span runs of a text node back into the text node itself.
+
+    Figma paints one text layer for `<p><span>shown</span> <span>tomorrow</span></p>`,
+    so the paragraph takes the copy and the span classes only fill in what the
+    paragraph left open.
+    """
+    by_id = {node["id"]: node for node in nodes}
+    children: dict[str, list[dict[str, Any]]] = {}
+    for node in nodes:
+        children.setdefault(node.get("parentId") or "", []).append(node)
+    metadata_ids = metadata_ids or set()
+    for node in nodes:
+        if not node.get("synthetic") or node.get("tag") not in INLINE_TAGS:
+            continue
+        if node["id"] in metadata_ids:
+            # A real layer of its own: Figma paints it, so leave it there.
+            continue
+        parent = by_id.get(node.get("parentId") or "")
+        if parent is None or parent.get("tag") not in PARAGRAPH_TAGS:
+            continue
+        parent["text"] += node.get("edgeText") or node.get("text", "")
+        parent["rawText"] += node.get("rawText", "")
+        inline = inline_text_style(node.get("classTokens", []))
+        for key, value in inline.items():
+            parent.setdefault("inlineStyle", {}).setdefault(key, value)
+
+    for node in nodes:
+        if node.get("tag") not in PARAGRAPH_TAGS:
+            continue
+        # A Figma text layer is one layer whatever JSX wraps its copy in, so it
+        # takes every run; anything else only takes runs that are not layers.
+        real_layer = node["id"] in metadata_ids
+        runs = [child for child in children.get(node["id"], [])
+                if child.get("tag") in INLINE_TAGS
+                and (real_layer or child["id"] not in metadata_ids)]
+        if not runs:
+            continue
+        if not real_layer:
+            node["text"] = repair_runs([child.get("edgeText") or child.get("text", "")
+                                        for child in runs]).strip()
+            node["rawText"] = "".join(child.get("rawText", "") for child in runs)
+        # The runs are gone as layers: their text belongs to this node's box.
+        node["mergedRuns"] = [child["id"] for child in runs]
+
+
+def repair_runs(runs: list[str]) -> str:
+    """Join inline runs the way the stylesheet renders them.
+
+    Runs are concatenated as written: `<span>pilih </span><span>Izinkan</span>`
+    keeps its space because the span carried it, and `In-App:` + ` tampil` the
+    same. Nothing is invented here — a space that the markup does not state is
+    not added.
+    """
+    return "".join(runs)
+
+
+def effective_text_style(context: dict[str, Any] | None,
+                         groups: dict[str, Any]) -> dict[str, Any]:
+    """Typography for a text node: its own classes, then the inline runs.
+
+    A paragraph that hands its copy to spans also hands it the size: the
+    paragraph itself says text-[0px] and leading-[0] because the spans set the
+    real values.
+    """
+    style = {
+        "fontFamily": groups["appearance"].get("fontFamily", {}).get("value"),
+        "fontStyle": groups["appearance"].get("fontStyle", {}).get("value"),
+        "fontWeight": groups["appearance"].get("fontWeight", {}).get("value"),
+        "fontSize": groups["appearance"].get("fontSize", {}).get("value"),
+        "lineHeight": groups["appearance"].get("lineHeight", {}).get("value"),
+        "letterSpacing": groups["appearance"].get("letterSpacing", {}).get("value"),
+        "color": groups["fill"].get("color", {}).get("value"),
+    }
+    inline = (context or {}).get("inlineStyle") or {}
+    if not inline:
+        return style
+    for key in ("fontFamily", "fontSize", "lineHeight", "letterSpacing", "color"):
+        value = style.get(key)
+        # `text-[0px]` and `leading-[0]` are not sizes, they say the spans set them.
+        nothing = value is None or value == "" or (
+            key in ("fontSize", "lineHeight") and _tailwind_length(str(value)) == 0)
+        if nothing and inline.get(key):
+            style[key] = inline[key]
+    normal_style = style.get("fontStyle") in (None, "normal")
+    if normal_style and inline.get("fontStyle"):
+        style["fontStyle"] = inline["fontStyle"]
+    weight = style.get("fontWeight")
+    if not isinstance(weight, (int, float)) and inline.get("fontWeight"):
+        style["fontWeight"] = inline["fontWeight"]
+        if normal_style and inline.get("fontStyle"):
+            style["fontStyle"] = inline["fontStyle"]
+    return style
 
 
 # ---------------------------------------------------------------------------
@@ -626,11 +1042,16 @@ def parse_classes(tokens: list[str], groups: dict[str, Any]) -> None:
             continue
 
         # Typography belongs to the text payload, carried in fill/appearance groups.
-        family = re.search(r"font-\[family-name:var\([^,]+,'([^']+)'\)\]", plain)
+        family = re.search(r"font-\[family-name:var\([^,]+,'([^']+)'\)\]", plain) or \
+            re.search(r"family-name:var\([^,]+,\s*'?([^',)]+)", plain) or \
+            re.fullmatch(r"font-\[\s*'?([^'\],]+)(?::([^']+))?'?\s*\]", plain)
         if family:
-            name, _, style = family.group(1).partition(":")
-            set_value(appearance, "fontFamily", name.replace("_", " "), "context", raw)
-            set_value(appearance, "fontStyle", style.replace("_", " ") or "Regular", "context", raw)
+            groups = family.groups()
+            name, style = (groups[0], (groups[1] or "") if len(groups) > 1 else "")
+            name, _, inline_style = name.replace("_", " ").partition(":")
+            set_value(appearance, "fontFamily", name, "context", raw)
+            set_value(appearance, "fontStyle", (inline_style or style or "Regular").replace("_", " "),
+                      "context", raw)
             continue
         weight = re.search(r"font-\[var\([^,]+,(\d+)\)\]", plain)
         if weight:
@@ -748,8 +1169,29 @@ def classify_primitive(node: dict[str, Any], context: dict[str, Any] | None,
 
 
 def group_number(group: dict[str, Any], key: str) -> float | None:
+    """A group's numeric value, or None.
+
+    Class-derived values arrive as the raw string (`p-0` → `"0"`), so every
+    reader would otherwise have to coerce. Arithmetic here is float by
+    contract: `None` means "not stated", never "zero".
+    """
     item = group.get(key)
-    return item.get("value") if isinstance(item, dict) else None
+    if not isinstance(item, dict):
+        return None
+    value = item.get("value")
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip().rstrip("px"))
+        except ValueError:
+            # Not every group holds a number: labels and enum choices share the
+            # same `{value, source, raw}` shape, and callers that want the
+            # label read `item["value"]` directly.
+            return value
+    return None
 
 
 def has_geometry(node: dict[str, Any]) -> bool:
@@ -770,6 +1212,27 @@ def padding_axis(padding: dict[str, Any], axis: str,
     if start_value is not None or end_value is not None:
         return (start_value or 0.0) + (end_value or 0.0)
     return both or 0.0
+
+
+def flex_weight(node: dict[str, Any]) -> float | None:
+    """Flex grow weight from `flex-*`, or None when the child does not grow.
+
+    Tailwind's arbitrary value `flex-[1_0_0]` parses into `layout["flex"]`
+    verbatim, so the shorthand has to be read as `grow shrink basis`.
+    """
+    item = node["layout"].get("flex")
+    if item is None:
+        return None
+    raw = item.get("value") if isinstance(item, dict) else item
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw) or None
+    parts = str(raw).replace("_", " ").replace(",", " ").split()
+    if not parts or parts[0] in ("none", "initial"):
+        return None
+    first = first_number(parts[0])
+    return float(first) if first else None
 
 
 EXPLICIT_BOX_RE = re.compile(
@@ -808,6 +1271,8 @@ def find_asset_host(context: dict[str, Any],
         child = children[0]
         if child.get("assetVars"):
             leaves.append(child["id"])
+            if has_explicit_box(child):
+                host = child
             return host, child["assetVars"], leaves
         if has_explicit_box(child):
             host = child
@@ -831,6 +1296,91 @@ def asset_descendant_ids(host: dict[str, Any],
     return result
 
 
+def intrinsic_extent(node: dict[str, Any],
+                     by_id: dict[str, dict[str, Any]],
+                     axis: str) -> float | None:
+    """The size a context-only box takes from its own content.
+
+    A `shrink-0` wrapper has no size of its own, so its extent on the main axis
+    is its children's plus its own padding and gaps. Without this the box has
+    no height at all and the band below it starts in the wrong place.
+    """
+    children = [by_id[item] for item in node.get("childIds", []) if item in by_id]
+    if not children:
+        # A leaf has no content to size it, but the class list may have said.
+        return group_number(node.get("position", {}), "size")
+    layout = node.get("layout") or {}
+    padding = layout.get("padding", {})
+    if axis == "height":
+        pad = padding_axis(padding, "y", "top", "bottom")
+    else:
+        pad = padding_axis(padding, "x", "left", "right")
+    gap = group_number(layout, "gap") or 0.0
+    direction = str(group_number(layout, "direction") or "row").lower()
+    stacked = direction in ("column", "col") if axis == "height" else direction in ("row", "")
+    total = pad
+    counted = 0
+    for child in children:
+        size = group_number(child["position"], axis)
+        if size is None:
+            size = group_number(child["position"], "size")
+        if size is None:
+            size = intrinsic_extent(child, by_id, axis)
+        if size is None:
+            return None
+        if stacked and counted:
+            total += gap
+        total += size
+        counted += 1
+    return total if counted else None
+
+
+def carry_content_box(parent: dict[str, Any], child: dict[str, Any]) -> None:
+    """Give an unresolved flex container the content box its own parent implies.
+
+    A `flex-[1_0_0]` panel is sized by what its siblings leave, so it has no
+    heights of its own until that space is known. Its children still need to be
+    placed from its padding and direction; a box spanning the grandparent's
+    content area does that without inventing coordinates.
+    """
+    position = parent["position"]
+    for key in ("relX", "relY"):
+        if group_number(position, key) is not None:
+            continue
+        set_value(position, key, group_number(child["position"], key),
+                  "inferred-context", "carried from the parent's content box")
+    for key in ("width", "height"):
+        if group_number(position, key) is not None:
+            continue
+        set_value(position, key, 0.0, "inferred-context",
+                  "unresolved flex container: children position inside it")
+
+
+def child_offset(node: dict[str, Any], nodes: list[dict[str, Any]],
+                 by_id: dict[str, dict[str, Any]], axis: str = "x") -> float:
+    """How far a context-only node sits from its nearest measured ancestor.
+
+    A JSX subtree can be several levels deep with no Figma geometry in between,
+    so the offsets of the whole chain have to add up before anything lands in a
+    measured parent's content box.
+    """
+    key = "relX" if axis == "x" else "relY"
+    offset_key = "offsetX" if axis == "x" else "offsetY"
+    total = 0.0
+    seen: set[str] = set()
+    cursor: dict[str, Any] | None = node
+    while cursor is not None and cursor["id"] not in seen:
+        seen.add(cursor["id"])
+        if "metadata-node-missing" not in cursor["gaps"]:
+            return total
+        value = group_number(cursor["position"], offset_key)
+        if value is None:
+            value = group_number(cursor["position"], key)
+        total += value or 0.0
+        cursor = by_id.get(cursor.get("parentId"))
+    return total
+
+
 def infer_context_geometry(nodes: list[dict[str, Any]]) -> None:
     """Place context-only children inside a measured parent's content box.
 
@@ -838,14 +1388,24 @@ def infer_context_geometry(nodes: list[dict[str, Any]]) -> None:
     children exist only in design context. The JSX classes still carry size,
     padding, gap and flex weights, so those children can be placed without
     inventing coordinates from the screenshot.
+
+    A context-only container has to be resolved before its own children, so the
+    nodes are walked in depth order: a `p-[8px]` header around a 32px avatar is
+    48px tall, and the band below it only starts at 48, not at a guessed 340.
     """
     by_id = {node["id"]: node for node in nodes}
-    for node in nodes:
+    for node in sorted(nodes, key=lambda item: item.get("depth", 0)):
         if "metadata-node-missing" not in node["gaps"]:
             continue
         if node["primitive"] not in ALLOWED_PRIMITIVES or has_geometry(node):
             continue
         parent = by_id.get(node["parentId"])
+        if parent is not None and "metadata-node-missing" in parent["gaps"]:
+            # Depth order already resolved the parent; if it still has no
+            # geometry it is a flex child of its own parent and only its
+            # siblings' sizes are known. Borrow the content box so its
+            # children are placed from the real padding, not skipped.
+            carry_content_box(parent, node)
         if parent is None or not has_geometry(parent):
             continue
         siblings = [
@@ -868,17 +1428,36 @@ def infer_context_geometry(nodes: list[dict[str, Any]]) -> None:
         direction = str(direction or group_number(parent_layout, "direction") or "row").lower()
         align = str(group_number(parent_align, "alignItems") or "").lower()
         justify = str(group_number(parent_align, "justifyContent") or "").lower()
-
-        origin_x = group_number(parent_position, "relX") + pad_x
-        origin_y = group_number(parent_position, "relY") + pad_y
-        content_width = group_number(parent_position, "width") - 2 * pad_x
-        content_height = group_number(parent_position, "height") - 2 * pad_y
+        # Two origins, two spaces. `relX` is measured from the parent's own
+        # parent, so a child's `relX` is `parent.relX + local`; writing an
+        # absolute value into `relX` corrupts the chain for every reader that
+        # sums ancestors. `absX` is the device coordinate and is what keeps the
+        # whole page aligned however many wrappers deep it goes.
+        parent_abs_x = group_number(parent_position, "absX")
+        parent_abs_y = group_number(parent_position, "absY")
+        parent_rel_x = group_number(parent_position, "relX")
+        parent_rel_y = group_number(parent_position, "relY")
+        if "metadata-node-missing" in parent["gaps"]:
+            # A context-only parent has no `relX` of its own, so its chain of
+            # offsets is the only thing that can give its content box an origin.
+            base_x = child_offset(parent, nodes, by_id)
+            base_y = child_offset(parent, nodes, by_id, axis="y")
+        else:
+            # A measured parent already says where it sits. Its `relX` is that
+            # place in its own parent's space, which is exactly the base a
+            # child's `relX` continues from.
+            base_x = 0.0 if parent_rel_x is None else parent_rel_x
+            base_y = 0.0 if parent_rel_y is None else parent_rel_y
+        parent_width = group_number(parent_position, "width")
+        parent_height = group_number(parent_position, "height")
+        content_width = parent_width - 2 * pad_x
+        content_height = parent_height - 2 * pad_y
+        origin_x = base_x + pad_x
+        origin_y = base_y + pad_y
         vertical = direction in ("column", "col") or (
             direction == "" and group_number(parent_layout, "display") is None)
 
         sizes: dict[str, tuple[float, float]] = {}
-        fixed = 0.0
-        flex_ids: list[str] = []
         for child in siblings:
             width = group_number(child["position"], "width")
             if width is None:
@@ -887,25 +1466,33 @@ def infer_context_geometry(nodes: list[dict[str, Any]]) -> None:
             if height is None:
                 height = group_number(child["position"], "size")
             sizes[child["id"]] = (width, height)
-            axis = height if vertical else width
-            if axis is None:
-                flex_ids.append(child["id"])
-            else:
-                fixed += axis
-        available = (content_height if vertical else content_width) - gap * (len(siblings) - 1) - fixed
-        share = available / len(flex_ids) if flex_ids and available > 0 else 0.0
+            if height is None and vertical:
+                sizes[child["id"]] = (width, intrinsic_extent(child, by_id, "height"))
+            elif width is None and not vertical:
+                sizes[child["id"]] = (intrinsic_extent(child, by_id, "width"), height)
+        # A `flex-[1_0_0]` child fills the space the sized siblings leave. A
+        # sibling with no size at all only gets the parent's content width, so
+        # it is not a constraint the flex child has to subtract.
+        flex_ids = [child["id"] for child in siblings if flex_weight(child)]
+        sized = [sizes[child["id"]][1 if vertical else 0] for child in siblings
+                 if child["id"] not in flex_ids
+                 and sizes[child["id"]][1 if vertical else 0] is not None]
+        free = (content_height if vertical else content_width) - gap * (len(siblings) - 1) - sum(sized)
+        share = free / len(flex_ids) if flex_ids and free > 0 else None
         resolved: dict[str, tuple[float, float]] = {}
         for child in siblings:
             width, height = sizes[child["id"]]
-            if child["id"] in flex_ids:
+            if share is not None and child["id"] in flex_ids:
                 if vertical:
                     height = share
                 else:
                     width = share
             if vertical:
                 width = width if width is not None else content_width
+                height = height if height is not None else content_height
             else:
                 height = height if height is not None else content_height
+                width = width if width is not None else content_width
             if width is None or height is None:
                 continue
             resolved[child["id"]] = (width, height)
@@ -944,14 +1531,22 @@ def infer_context_geometry(nodes: list[dict[str, Any]]) -> None:
             raw = f"inferred from parent {parent['id']} context layout"
             set_value(child["position"], "relX", round(x, 3), "inferred-context", raw)
             set_value(child["position"], "relY", round(y, 3), "inferred-context", raw)
-            set_value(child["position"], "offsetX", round(x - group_number(parent_position, "relX"), 3), "inferred-context", raw)
-            set_value(child["position"], "offsetY", round(y - group_number(parent_position, "relY"), 3), "inferred-context", raw)
-            parent_abs_x = group_number(parent_position, "absX")
-            parent_abs_y = group_number(parent_position, "absY")
+            # `offset` is this child's own shift inside its parent's content
+            # box, so it starts at zero: the parent's own position is already
+            # folded into `x`/`y` and subtracting it again would drop it twice.
+            # `child_offset` adds these up, and a second subtraction made every
+            # inferred grandchild land 8x12 short of its real place.
+            set_value(child["position"], "offsetX", round(x - base_x, 3), "inferred-context", raw)
+            set_value(child["position"], "offsetY", round(y - base_y, 3), "inferred-context", raw)
+            # `x`/`y` are parent-relative already, which is the same space
+            # `relX`/`absX` are both derived in: `relX` adds the parent's own
+            # `relX`, `absX` adds the parent's absolute origin.
             if parent_abs_x is not None:
-                set_value(child["position"], "absX", round(parent_abs_x + x - group_number(parent_position, "relX"), 3), "inferred-context", raw)
+                set_value(child["position"], "absX", round(parent_abs_x + (x - base_x), 3),
+                          "inferred-context", raw)
             if parent_abs_y is not None:
-                set_value(child["position"], "absY", round(parent_abs_y + y - group_number(parent_position, "relY"), 3), "inferred-context", raw)
+                set_value(child["position"], "absY", round(parent_abs_y + (y - base_y), 3),
+                          "inferred-context", raw)
             set_value(child["position"], "width", round(width, 3), "inferred-context", raw)
             set_value(child["position"], "height", round(height, 3), "inferred-context", raw)
             child["gaps"] = [
@@ -1039,6 +1634,12 @@ def merge_nodes(root: dict[str, Any], metadata_nodes: list[dict[str, Any]],
             "synthetic": True,
         }
         extra_by_id[extra["id"]] = extra
+
+    # A paragraph that owns its inline runs has no run layers of its own.
+    merged_runs: set[str] = set()
+    for context in context_nodes:
+        merged_runs.update(context.get("mergedRuns") or ())
+    extra_by_id = {key: value for key, value in extra_by_id.items() if key not in merged_runs}
 
     all_nodes = {**meta_by_id, **extra_by_id}
     for context in context_nodes:
@@ -1145,16 +1746,17 @@ def merge_nodes(root: dict[str, Any], metadata_nodes: list[dict[str, Any]],
 
         text_payload: dict[str, Any] = {}
         if primitive == "text":
+            style = effective_text_style(context, groups)
             text_payload = {
                 "value": text,
                 "rawValue": (context or {}).get("rawText", ""),
-                "fontFamily": groups["appearance"].get("fontFamily", {}).get("value"),
-                "fontStyle": groups["appearance"].get("fontStyle", {}).get("value"),
-                "fontWeight": groups["appearance"].get("fontWeight", {}).get("value"),
-                "fontSize": groups["appearance"].get("fontSize", {}).get("value"),
-                "lineHeight": groups["appearance"].get("lineHeight", {}).get("value"),
-                "letterSpacing": groups["appearance"].get("letterSpacing", {}).get("value"),
-                "color": groups["fill"].get("color", {}).get("value"),
+                "fontFamily": style["fontFamily"],
+                "fontStyle": style["fontStyle"],
+                "fontWeight": style["fontWeight"],
+                "fontSize": style["fontSize"],
+                "lineHeight": style["lineHeight"],
+                "letterSpacing": style["letterSpacing"],
+                "color": style["color"],
                 "align": groups["alignment"].get("textAlign", {}).get("value"),
                 "alignV": groups["alignment"].get("textAlignVertical", {}).get("value"),
             }
@@ -1242,10 +1844,13 @@ def main(argv: list[str] | None = None) -> int:
         if not path.is_file():
             raise SystemExit(f"missing {path}; run acquire.py first")
 
-    root, metadata_nodes = parse_metadata(metadata_path.read_text(encoding="utf-8"), args.node_id.replace("-", ":"))
+    metadata_text = metadata_path.read_text(encoding="utf-8")
+    root, metadata_nodes = parse_metadata(metadata_text, args.node_id.replace("-", ":"))
+    metadata_ids = set(METADATA_ID_RE.findall(metadata_text))
     context_source = context_path.read_text(encoding="utf-8")
     component_assets = parse_component_assets(context_source)
     context_nodes = parse_jsx(context_source, component_assets)
+    collapse_inline_text(context_nodes, metadata_ids)
 
     asset_map: dict[str, Any] = {}
     for var, url in ASSET_CONST_RE.findall(context_source):

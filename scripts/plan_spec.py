@@ -107,6 +107,7 @@ def build(plan: Dict[str, Any]) -> Dict[str, Any]:
         "target": plan.get("target", {}),
         "sourcePlan": "figcraft-plan.json",
         "order": "parents before children",
+        "coordinateSpace": "parent-relative",
         "nodes": ordered,
         "summary": {"ready": len(ordered), "unresolved": len(unresolved),
                     "unresolvedByField": dict(sorted(counter.items())),

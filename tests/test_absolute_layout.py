@@ -44,8 +44,11 @@ def scan_node(ref, parent, depth, rel, size, *, flex=False, gaps=None, abs_pos=N
 
 
 # Page sits at 1000,500 on the Figma canvas. Sidebar is placed inside it, and
-# the badge is a context-only node: Figma exposes no box for it, so the walk
-# has to sum the offsets to get 8,16 instead of trusting the inherited 0,0.
+# the badge is a context-only node: Figma exposes no box for it, so the scan
+# derives it from its parent's device corner plus its own offset, landing at
+# 1008,516. The position has to come from the scan's own rule, not from the
+# parent's corner: a scan that copied 1000,500 down would make every child of a
+# measured parent share its parent's place, which is the bug this guards.
 SCAN = {
     "version": 1,
     "traversal": {"algorithm": "preorder DFS", "root": "1:1", "nodes": 3,
@@ -54,7 +57,7 @@ SCAN = {
         scan_node("1:1", None, 0, (0, 0), (1280, 900), flex=True, abs_pos=(1000, 500)),
         scan_node("1:2", "1:1", 1, (0, 0), (48, 900), flex=True, abs_pos=(1000, 500)),
         scan_node("1:3", "1:2", 2, (8, 16), (32, 32), gaps=["metadata-node-missing"],
-                  abs_pos=(1000, 500)),
+                  abs_pos=(1008, 516)),
     ],
 }
 
@@ -143,10 +146,14 @@ class TestPlacedParentStillOwnsLayout(unittest.TestCase):
 
 class TestContextOnlyGeometry(unittest.TestCase):
     def test_a_context_only_node_sums_the_offsets_it_cannot_measure(self) -> None:
+        # The scan's device corner for this node is its parent's plus its own
+        # offset, so the plan must hand the build that same corner. Reading the
+        # inherited 1000,500 would put the badge on the parent's origin.
         by_id = {node["id"]: node for node in SCAN["nodes"]}
         geometry, missing = dfs_to_plan.geometry_of(by_id["1:3"], by_id)
         self.assertEqual(missing, [])
-        self.assertEqual((geometry["x"], geometry["y"]), (8.0, 16.0))
+        self.assertEqual((geometry["x"], geometry["y"]), (1008.0, 516.0))
+        self.assertEqual((geometry["x"] - 1000.0, geometry["y"] - 500.0), (8.0, 16.0))
 
     def test_a_measured_node_keeps_its_device_position(self) -> None:
         by_id = {node["id"]: node for node in SCAN["nodes"]}
@@ -158,8 +165,8 @@ class TestContextOnlyGeometry(unittest.TestCase):
         # offset is the summed one, not the inherited 0,0.
         spec, _ = plan_from(SCAN, layout_prefixes=[])
         nodes = {node["figmaRef"]: node for node in spec["nodes"]}
-        self.assertEqual(nodes["1:3"]["geometry"]["x"], 8.0)
-        self.assertEqual(nodes["1:3"]["geometry"]["y"], 16.0)
+        self.assertEqual(nodes["1:3"]["geometry"]["x"] - 1000.0, 8.0)
+        self.assertEqual(nodes["1:3"]["geometry"]["y"] - 500.0, 16.0)
 
 
 class TestAssetOrigin(unittest.TestCase):

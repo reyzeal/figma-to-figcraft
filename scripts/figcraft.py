@@ -61,6 +61,8 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--root-id", required=True, type=int)
     build.add_argument("--use-repair", action="store_true",
                        help="build build-spec-repaired.json when a repair plan wrote it")
+    build.add_argument("--result", default="build-direct-result.json",
+                       help="where build_direct writes the created ids")
     build.set_defaults(func=wiring.cmd_build)
 
     plan = sub.add_parser("plan", help="precompute asset placement JSON")

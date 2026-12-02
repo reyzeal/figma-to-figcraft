@@ -27,6 +27,11 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 SCRIPTS = Path(__file__).resolve().parent
+# The command line lives in figcraft.py. This module is a library: it has no
+# `__main__` block, so launching it as a script parses nothing and exits 0.
+# `run` used to re-enter itself through `Path(__file__).resolve()`, which made
+# every recorded sub-step a silent no-op that still reported `code: 0`.
+CLI = SCRIPTS / "figcraft.py"
 sys.path.insert(0, str(SCRIPTS))
 
 import asset_transaction as tx  # noqa: E402
@@ -72,9 +77,18 @@ def run_script(script: Path, argv: list[object], check: bool = True) -> dict[str
         try:
             payload = json.loads(output)
         except json.JSONDecodeError:
-            pass
+            # Several commands run a helper and then print their own summary, so
+            # their stdout is two JSON documents in a row. That is still a real
+            # report; only an empty one means argparse never ran.
+            payload = None
     if check and completed.returncode:
         raise RuntimeError(f"{script.name} failed ({completed.returncode}): {output[-2000:]}")
+    # Exit 0 with no output is what a module launched without a `__main__` block
+    # looks like: argparse never ran, so the work never happened. Treating that
+    # as success is how a whole run reported pass while writing nothing.
+    if check and not output:
+        raise RuntimeError(f"{script.name} {' '.join(str(v) for v in argv[:2])} "
+                           f"exited 0 without reporting anything")
     return {"code": completed.returncode, "output": output, "json": payload}
 
 
@@ -450,7 +464,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     subprocess.run([sys.executable, str(BUILD_DIRECT), "--workdir", str(workdir),
                     "--spec", spec, "--root-id", str(args.root_id),
                     "--layout-filter", str(workdir / args.layout_filter),
-                    "--apply"], check=True)
+                    "--result", args.result, "--apply"], check=True)
     print(json.dumps({"status": "pass", "rootId": args.root_id, "spec": spec}, indent=2))
     return 0
 
@@ -1454,9 +1468,9 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         common = ["--workdir", workdir, "--source-spec", "build-spec-original.json",
                   "--spec-out", "build-spec.json", "--layout-filter", "layout-filter.json"]
-        record("prepare", run_script(Path(__file__).resolve(), [
+        record("prepare", run_script(CLI, [
             "prepare", *common, "--offset-x", args.offset_x, "--offset-y", args.offset_y]))
-        record("build", run_script(Path(__file__).resolve(), [
+        record("build", run_script(CLI, [
             "build", *common, "--root-id", page_id]))
 
         build_result = load(workdir / "build-direct-result.json")
@@ -1465,15 +1479,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             raise ValueError("build result has no id for the root frame")
         report["rootId"] = root_id
 
-        record("asset_plan", run_script(Path(__file__).resolve(), [
+        record("asset_plan", run_script(CLI, [
             "plan", *common, "--offset-x", args.offset_x, "--offset-y", args.offset_y,
             "--plan", "figcraft-plan.json", "--build-result", "build-direct-result.json",
             "--asset-map", "asset-map.json", "--layout-offset", "layout-offset.json",
             "--plan-out", "asset-placement-ready.json",
             "--exec-out", "asset-execution-plan.json", "--allow-unreferenced-skips"]))
-        record("asset_dry_run", run_script(Path(__file__).resolve(), [
+        record("asset_dry_run", run_script(CLI, [
             "assets", "--workdir", workdir, "--dry-run"]))
-        record("asset_apply", run_script(Path(__file__).resolve(), [
+        record("asset_apply", run_script(CLI, [
             "assets", "--workdir", workdir]))
 
         built = workdir / "figcraft-built.png"
@@ -1484,7 +1498,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not built.is_file():
             raise RuntimeError(f"export did not write {built}")
 
-        record("verify", run_script(Path(__file__).resolve(), [
+        record("verify", run_script(CLI, [
             "verify", *common, "--offset-x", args.offset_x, "--offset-y", args.offset_y,
             "--exec-file", "asset-execution-plan.json",
             "--layout-offset", "layout-offset.json",
@@ -1494,13 +1508,39 @@ def cmd_run(args: argparse.Namespace) -> int:
             "--verify-out", "verify-wiring.json"]))
 
         execution = load(workdir / "asset-execution-result.json")
+
+        # Shape and place are the other two thirds of "did it build right".
+        # They used to live only behind the `geometry` subcommand, so a run
+        # reported pass without ever asking whether an element kept its aspect
+        # ratio or its position. They run here, from the ids this build wrote,
+        # because that is the only moment both the mapping and the layers exist.
+        record("geometry", run_script(CLI, [
+            "geometry", "--workdir", workdir, "--scan", "dfs-scan.json",
+            "--build-spec", "build-spec.json",
+            "--build-result", "build-direct-result.json",
+            # The build result is the only ref -> id mapping that exists: FigCraft
+            # does not persist `codeLinks`, so a document-only measurement finds
+            # nothing to compare against and refuses for the wrong reason.
+            "--fixture", "build-direct-result.json",
+            "--root-id", str(root_id), "--refresh"]))
+
         verification = load(workdir / "verify-wiring.json")
+        geometry_result = load(workdir / "geometry-validation.json")
         build_errors = [str(item) for item in (build_result.get("errors") or [])]
         if build_errors:
             # A layer the document put somewhere else, or refused, is a wrong
             # drawing even when every other step reported pass.
             raise RuntimeError(f"build placed {len(build_errors)} layer(s) wrong: "
                                f"{build_errors[:3]}")
+        # Geometry is a verdict, not a report: `--strict` exits nonzero on a
+        # distorted image or a misplaced layer, and a pass that ignores it is
+        # the pass this step exists to prevent.
+        if geometry_result.get("status") != "pass":
+            raise RuntimeError(
+                "geometry failed: shape "
+                f"{(geometry_result.get('summary') or {}).get('verdict')}, "
+                f"layout {(geometry_result.get('layout', {}).get('summary') or {}).get('verdict')}"
+                f" — {geometry_result.get('error') or geometry_result.get('report')}")
         comparisons = []
         for item in verification.get("comparisons", []):
             result = item.get("result", {})
@@ -1516,6 +1556,15 @@ def cmd_run(args: argparse.Namespace) -> int:
             "figcraftPageId": page_id,
             "rootId": root_id,
             "assetsPlaced": len(execution.get("results", [])),
+            "geometry": {
+                "status": geometry_result.get("status"),
+                "shape": (geometry_result.get("summary") or {}).get("verdict"),
+                "layout": (geometry_result.get("layout", {}).get("summary") or {}).get("verdict"),
+                "layoutSummary": {
+                    key: value for key, value
+                    in (geometry_result.get("layout", {}).get("summary") or {}).items()
+                    if key != "worst"},
+            },
             "warnings": report["warnings"],
             "comparisons": comparisons,
             "report": str(workdir / "port-run.json"),

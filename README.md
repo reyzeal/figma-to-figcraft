@@ -1,0 +1,200 @@
+<p align="right">
+  <img src="assets/icon.webp" alt="Figma to FigCraft project icon" width="96">
+</p>
+
+# Figma to FigCraft, DFS scan
+
+**Port a Figma frame into FigCraft with one compact scripted run.**
+
+`figma-to-figcraft` is a Pi skill that acquires a Figma frame, audits every node with a depth-first scan, precomputes all coordinates as JSON, builds direct FigCraft primitives, places assets, exports the result and verifies it numerically. The Figma file stays read-only. The agent judges the generated artifacts; it does not hand-write layer geometry or inline placement code.
+
+This is the successor to the archived `figma-to-figcraft-port` skill. It is standalone: every helper it uses is bundled under `scripts/`, with no `vendor/` directory and no runtime dependency on the old skill.
+
+## What changed from the old skill
+
+- One default command, `figcraft_wiring.py run`, replaces the manual acquire → scan → plan → build → place chain.
+- Every coordinate repair and asset command is written to JSON **before** FigCraft is mutated. LLM work is review, not arithmetic.
+- A full DFS node audit is the source of truth. Unsupported nodes stay in `containers` and `gaps` instead of becoming approximate frames.
+- The builder emits exact direct types: `frame`, `section`, `slice`, `rectangle`, `ellipse`, `polygon`, `star`, `line`, `text`, `component` and `vector`.
+- Asset placement is executed from `asset-execution-plan.json`. SVG imports use `file.import` + `node.reparent`, with parent-relative x/y corrected in advance.
+- Verification reports measured `changedPercent`, difference counts, pixel probes and text-literal checks. Adjectives are not evidence.
+- Acquisition creates one Figma session and runs fetch plus page lookup concurrently, with a short-lived page-report cache.
+
+## One-shot run
+
+```bash
+python3 <skill>/scripts/figcraft_wiring.py run \
+  --workdir /absolute/workdir \
+  --file-key <fileKey> \
+  --node-id <nodeId> \
+  --figcraft-page-id <figcraftPageId> \
+  --offset-x <dx>
+```
+
+Useful flags:
+
+| Flag | Meaning |
+| --- | --- |
+| `--figcraft-page-id` | Target page id. Defaults to the current page from `inspect_document`. |
+| `--offset-x`, `--offset-y` | Move the new frame away from existing frames. |
+| `--layout-refs` | Comma-separated Figma ref prefixes allowed to keep auto layout. Default: empty. |
+| `--page-id` | Skip the Figma page search when the owning page is already known. |
+| `--session-id` | Reuse a live Figma session; acquisition retries with a fresh session once if it fails. |
+| `--lookup-workers` | Parallel page lookups. Default: 8. Too many can hit the Figma seat's MCP limit. |
+| `--refresh-page-cache` | Ignore the cached page report. |
+
+The command writes these artifacts before touching FigCraft: `build-spec-original.json`, `layout-offset.json`, `build-spec.json`, `figcraft-plan.json`, `asset-placement-ready.json` and `asset-execution-plan.json`. It then builds, dry-runs asset execution, applies it, exports the new frame and compares it with the Figma reference. `port-run.json` is the final evidence.
+
+A failed asset that no emitted node references is a warning. A failed asset that **is** referenced is fatal. If `status: fail` appears, repair the helper or its test and rerun the single command. Do not hand-edit the generated JSON or patch the document manually.
+
+## Pipeline
+
+```text
+       FIGMA (read-only)
+             |
+             v
+  acquire: session + metadata + context + screenshot
+             |
+             v
+  dfs_scan: every node, preorder DFS, explicit gaps
+             |
+             v
+  dfs_to_plan: direct primitives + build spec
+             |
+             v
+  wiring: offset JSON + placement JSON  <-- all arithmetic here
+             |
+             v
+  build_direct -> asset execution -> export
+             |
+             v
+  compare_design + pixel/text helpers -> port-run.json
+```
+
+## Non-negotiables
+
+1. Fetch from Figma. Never reconstruct from a screenshot alone.
+2. Work in an explicit absolute directory outside `$HOME`.
+3. Keep Figma read-only.
+4. Scan every node under the target frame, including hidden nodes, instance sublayers and synthetic wrappers.
+5. Never invent geometry. Metadata wins; context classes are fallbacks with source evidence.
+6. Only directly mappable primitives are emitted. Unsupported types stay in the audit, not in the layer tree.
+7. Only asset leaves are `merged-into-parent`; a sized wrapper remains its own layer.
+8. Auto layout is emitted only for an explicit allowlist. Static measured coordinates stay authoritative everywhere else.
+9. Report measured render comparisons, not adjectives.
+
+The full contract is in [`SKILL.md`](SKILL.md).
+
+## Example result
+
+A real port of Figma node `8575:99232` onto a new FigCraft page produced:
+
+```text
+DFS nodes scanned:            72
+Layers emitted:               68
+SVG assets placed:            10
+built vs built:               changedPercent 0.0, 0 differences
+reference vs built:           changedPercent 3.3, 40 differences
+unreferenced asset failures:  1 (Figma footer-only placeholder, not node-referenced)
+```
+
+The remaining differences were text antialiasing and SVG colour/opacity values, recorded per node id. The run saved the document with `dirty: false`.
+
+## Installation
+
+For [Pi](https://github.com/earendil-works/pi):
+
+```bash
+git clone https://github.com/reyzeal/figma-to-figcraft.git \
+  ~/.pi/agent/skills/figma-to-figcraft
+```
+
+Then run `/reload` inside Pi. For project-local use, clone into `.pi/skills/figma-to-figcraft` instead. Pi also discovers `~/.agents/skills/` and `.agents/skills/`; keep the directory name equal to the `name:` in `SKILL.md`.
+
+## Requirements
+
+Required:
+
+- Pi with the `figma` and `figcraft` MCP servers connected.
+- Figma access to the source file.
+- FigCraft desktop app with its control port, e.g. `/usr/bin/figcraft --control 7979` and `figcraft-cli mcp --attach 7979`.
+- Python 3 for the bundled scripts.
+
+Optional:
+
+- `pillow` and `numpy` for `pixel_probe.py`, `pixel_diff.py`, `image_metrics.py` and golden-fixture helpers.
+- An image-capable model for qualitative review. Numeric gates remain the proof.
+- `FIGCRAFT_CONTROL_PORT`, `FIGCRAFT_CLI` and `FIGCRAFT_ACQUIRE_CACHE` to override defaults.
+
+## Architecture
+
+```text
+figma-to-figcraft/
+├── SKILL.md                    # runtime contract, one-shot workflow and failure rules
+├── assets/icon.webp            # project icon shown in this README
+├── docs/
+│   ├── figma-acquisition.md    # session, metadata, context, screenshot, page cache
+│   ├── dfs-schema.md           # exact dfs-scan.json contract
+│   └── figcraft-emission.md    # plan, build spec, asset placement, verification
+├── scripts/
+│   ├── figcraft_wiring.py      # one-shot run + prepare/build/plan/assets/verify
+│   ├── acquire.py              # concurrent Figma fetch + bounded page lookup
+│   ├── dfs_scan.py             # preorder DFS audit
+│   ├── dfs_to_plan.py          # direct-primitive emission plan and build spec
+│   ├── build_direct.py         # parent-first create_node calls
+│   ├── download_assets.py      # context-referenced asset download
+│   ├── plan_to_dict.py         # plan list -> dfsRef-keyed dict
+│   ├── asset_coordinate_fixes.py
+│   ├── asset_placer.py
+│   ├── pixel_probe.py
+│   ├── text_literal_check.py
+│   ├── workdir_report.py
+│   ├── mcp_client.py
+│   ├── measurement/            # geometry, spatial and report helpers
+│   └── ...                     # other bundled inspection/debug helpers
+├── tests/                      # regression tests
+├── LICENSE
+└── .gitignore
+```
+
+There is no `scripts/vendor/` directory. All helpers are first-class files in `scripts/`.
+
+## Work directory artifacts
+
+| Path | Purpose |
+| --- | --- |
+| `raw/fetch.json` | fileKey, nodeId, sessionId, density, targetWidth |
+| `raw/metadata.txt` | selected-node XML from Figma |
+| `raw/design-context.txt` | generated React/Tailwind context |
+| `reference.png` | downloaded Figma reference |
+| `figma-page-lookup.json` | owning page id and name |
+| `dfs-scan.json` | complete DFS node audit |
+| `figcraft-plan.json` | direct-primitive emission plan |
+| `build-spec.json` | exact `create_node` type input |
+| `build-direct-result.json` | Figma ref to FigCraft id map |
+| `asset-placement-ready.json` | placement with page and parent-relative coordinates corrected |
+| `asset-execution-plan.json` | exact command sequence for `assets` |
+| `asset-execution-result.json` | executed steps and MCP responses |
+| `figcraft-built.png` | exported result frame |
+| `verify-wiring.json` | measured comparison numbers |
+| `port-run.json` | final one-shot report: steps, warnings, root id and comparisons |
+
+## Documentation
+
+- [`SKILL.md`](SKILL.md) — runtime contract, non-negotiables, failure rules and helper index.
+- [`docs/figma-acquisition.md`](docs/figma-acquisition.md) — Figma URL inputs, session reuse, cache flags and source shapes.
+- [`docs/dfs-schema.md`](docs/dfs-schema.md) — node fields, geometry, layout, payloads and gap codes.
+- [`docs/figcraft-emission.md`](docs/figcraft-emission.md) — plan rules, build spec, asset placement and verification.
+
+## Development and testing
+
+```bash
+python3 -m unittest discover -s tests -v
+python3 -m compileall -q scripts tests
+```
+
+The suite has 39 tests. It covers DFS parsing, primitive emission, acquisition retry and bounded parallelism, coordinate arithmetic, plan conversion, helper reports and the one-shot wiring parser.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).

@@ -83,7 +83,7 @@ Expected keys: `display`, `direction`, `wrap`, `gridCols`, `gridRows`, `gap`, `g
 
 Arbitrary Tailwind values with spaces are tokenized correctly. Examples: `grid-cols-[repeat(2,minmax(0,1fr))]`, `flex-[1_0_0]`, `gap-[12px_8px]`. `gap-[12px_8px]` becomes `gapX: 12` and `gapY: 8`.
 
-Emission maps `display: flex|inline-flex` to FigCraft `layout: horizontal`, `direction: col` to `vertical`, `gap` to `gap`, padding shorthand to `[top,right,bottom,left]`, `alignItems` to `crossAlign`, `justifyContent` to `mainAlign`, and `flex-[1...]` to `sizingH` or `sizingV: fill`. A `shrink-0` text layer uses `sizingH` and `sizingV: hug`. These keys are emitted into `build-spec.json`, but `build_direct.py` only sends them for refs matching `--layout-filter`; otherwise measured coordinates stay authoritative.
+Emission maps `display: flex|inline-flex` to FigCraft `layout: horizontal`, `direction: col` to `vertical`, `gap` to `gap`, padding shorthand to `[top,right,bottom,left]`, `alignItems` to `crossAlign`, `justifyContent` to `mainAlign`, and `flex-[1...]` to `sizingH` or `sizingV: fill`. A `shrink-0` text layer uses `sizingH` and `sizingV: hug`. These keys are emitted into `build-spec.json`, but `build_direct.py` only sends them for refs matching `--layout-filter`; otherwise measured coordinates stay authoritative. Whether a node is laid out by its parent or placed by its own offset is decided once per tree in `dfs_to_plan.resolve_layout`, root first, and recorded as `placement` on every plan node.
 
 ## Appearance
 

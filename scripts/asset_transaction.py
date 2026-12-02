@@ -43,6 +43,23 @@ class AssetFailure(RuntimeError):
         self.stage = stage
 
 
+class EmptySvgAsset(AssetFailure):
+    """The source SVG carries no geometry, so there is nothing to place.
+
+    Figma exports exactly what the document holds, and a fully transparent
+    icon exports as an empty group. That is a property of the source, not a
+    transient failure: retrying cannot fix it, and calling it an error would
+    make every such port look broken.
+    """
+
+    def __init__(self, asset: Any, imported: int) -> None:
+        super().__init__("file.import",
+                         f"{asset}: the source SVG has no geometry (empty group), "
+                         f"nothing to place")
+        self.asset = asset
+        self.imported = imported
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 

@@ -172,5 +172,100 @@ class TestApplyCalls(unittest.TestCase):
         self.assertTrue(errors and "FigCraft kept" in errors[0], errors)
 
 
+import dfs_to_plan  # noqa: E402
+
+
+def tree(*nodes: dict) -> list[dict]:
+    """A scan-shaped node list; only the keys placement reads are set."""
+    return [dict({"dfsIndex": index}, **node) for index, node in enumerate(nodes)]
+
+
+class TestPlacement(unittest.TestCase):
+    def test_a_static_root_owns_no_flow_and_keeps_its_offset(self) -> None:
+        layout = dfs_to_plan.resolve_layout(tree(
+            {"id": "1:1", "parentId": None},
+            {"id": "1:2", "parentId": "1:1"},
+        ))
+        self.assertEqual(layout["absolute"], ["1:1", "1:2"])
+        self.assertEqual(layout["flow"], [])
+
+    def test_a_child_of_an_auto_layout_parent_is_positioned_by_it(self) -> None:
+        layout = dfs_to_plan.resolve_layout(tree(
+            {"id": "1:1", "parentId": None, "layout": {"display": {"value": "flex"}}},
+            {"id": "1:2", "parentId": "1:1"},
+            {"id": "1:3", "parentId": "1:2"},
+        ))
+        # The root is placed itself, but its child belongs to its flow.
+        self.assertEqual(layout["absolute"], ["1:1", "1:3"])
+        self.assertEqual(layout["flow"], ["1:2"])
+
+    def test_an_absolute_child_leaves_the_flow_but_keeps_its_own_layout(self) -> None:
+        layout = dfs_to_plan.resolve_layout(tree(
+            {"id": "1:1", "parentId": None, "layout": {"display": {"value": "flex"}}},
+            {"id": "1:2", "parentId": "1:1", "layout": {"display": {"value": "flex"}},
+             "position": {"positionType": {"value": "absolute"}}},
+            {"id": "1:3", "parentId": "1:2"},
+        ))
+        self.assertIn("1:2", layout["absolute"])
+        self.assertIn("1:2", layout["flexible"])
+        self.assertIn("1:3", layout["flow"])
+
+    def test_a_layout_a_parent_cannot_own_does_not_flow_its_children(self) -> None:
+        # The build strips the root's layout, so its children have no flow to
+        # join and must keep the offset from the root box.
+        nodes = tree(
+            {"id": "1:1", "parentId": None, "layout": {"display": {"value": "flex"}}},
+            {"id": "1:2", "parentId": "1:1"},
+        )
+        layout = dfs_to_plan.resolve_layout(nodes, [])
+        self.assertEqual(layout["flow"], [])
+        self.assertEqual(layout["flexible"], [])
+        self.assertEqual(layout["absolute"], ["1:1", "1:2"])
+
+    def test_a_grandchild_follows_the_decision_made_for_its_parent(self) -> None:
+        # Reading a node on its own cannot answer this: only the decision
+        # already made for the parent says whether the child is placed or laid
+        # out, which is why the walk goes level by level from the root.
+        nodes = tree(
+            {"id": "1:1", "parentId": None, "layout": {"display": {"value": "flex"}}},
+            {"id": "1:2", "parentId": "1:1", "layout": {"display": {"value": "grid"}}},
+            {"id": "1:3", "parentId": "1:2"},
+        )
+        layout = dfs_to_plan.resolve_layout(nodes, ["1:1", "1:2"])
+        self.assertEqual(layout["flow"], ["1:2", "1:3"])
+        self.assertEqual(layout["flexible"], ["1:1", "1:2"])
+
+
+class TestLayerNames(unittest.TestCase):
+    def test_a_text_layer_is_named_by_what_it_says(self) -> None:
+        node = {"id": "1:3", "primitive": "text", "name": "p", "jsxTag": "p",
+                "text": {"value": "Halo dunia"}}
+        self.assertEqual(dfs_to_plan.layer_name(node), "Halo dunia")
+
+    def test_a_named_text_layer_keeps_its_name(self) -> None:
+        node = {"id": "1:3", "primitive": "text", "name": "Judul kartu", "jsxTag": "h2",
+                "text": {"value": "Halo dunia"}}
+        self.assertEqual(dfs_to_plan.layer_name(node), "Judul kartu")
+
+    def test_a_generated_type_name_is_replaced_by_the_text(self) -> None:
+        node = {"id": "1:3", "primitive": "text", "name": "Paragraph 12", "jsxTag": "p",
+                "text": {"value": "Total 12"}}
+        self.assertEqual(dfs_to_plan.layer_name(node), "Total 12")
+
+    def test_empty_and_unnamed_layers_still_get_a_findable_name(self) -> None:
+        empty = {"id": "1:4", "primitive": "text", "name": "", "jsxTag": "p", "text": {"value": "  "}}
+        frame = {"id": "1:5", "primitive": "frame", "figmaType": "FRAME", "name": "", "text": {}}
+        self.assertEqual(dfs_to_plan.layer_name(empty), "Text 1:4")
+        self.assertEqual(dfs_to_plan.layer_name(frame), "Frame 1:5")
+
+    def test_a_long_text_is_cut_at_a_word_boundary(self) -> None:
+        node = {"id": "1:6", "primitive": "text", "name": "p", "jsxTag": "p",
+                "text": {"value": " ".join(["kata"] * 40)}}
+        name = dfs_to_plan.layer_name(node)
+        self.assertLessEqual(len(name), dfs_to_plan.NAME_LIMIT + 1)
+        self.assertTrue(name.endswith("…"))
+        self.assertFalse(name[:-1].endswith(" "))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

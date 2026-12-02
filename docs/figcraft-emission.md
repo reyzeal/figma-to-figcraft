@@ -87,7 +87,7 @@ python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/build_direct.py
   --apply
 ```
 
-`layout-filter.json` is a JSON list of Figma ref prefixes. Only matching refs keep `layout`, `gap`, padding and alignment keys. A child keeps `sizingH`, `sizingV` and `absolute` only when its parent matches, because those keys need an auto-layout parent. `build_direct.py` sorts by `dfsIndex` and emits `index` so auto-layout children keep Figma reading order. Global auto layout reflows measured nodes and is not allowed.
+`layout-filter.json` is a JSON list of Figma ref prefixes. Only matching refs keep `layout`, `gap`, padding and alignment keys. `dfs_to_plan.py` takes the same `--layout-filter` and writes the resulting split into the spec's `layout` key: `flow` nodes are positioned by their parent and lose `x`, `y`, `width` and `height`, `absolute` nodes keep the offset from their own parent box, and `flexible` nodes are the ones that still own a layout. The walk runs breadth first from the root so each level uses the answer already made for its parent. A child keeps `sizingH`, `sizingV` and `absolute` only when its parent matches, because those keys need an auto-layout parent. `build_direct.py` sorts by `dfsIndex` and emits `index` so auto-layout children keep Figma reading order. Global auto layout reflows measured nodes and is not allowed.
 
 `build-direct-result.json` holds the Figma ref to FigCraft id map. Place assets with the bundled tool and the same filter:
 

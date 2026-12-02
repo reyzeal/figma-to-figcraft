@@ -103,7 +103,12 @@ def classify_skips(skipped: list[dict[str, Any]],
     fatal: list[dict[str, Any]] = []
     for item in skipped:
         name = str(item.get("asset", ""))
-        if name in referenced:
+        reason = str(item.get("reason", ""))
+        if reason.startswith("empty-source-svg"):
+            # The node is there and referenced; its art is transparent on purpose
+            # (or was never drawn). Nothing is missing from the port.
+            warnings.append({**item, "classification": "empty-source"})
+        elif name in referenced:
             fatal.append(item)
         else:
             warnings.append({**item, "classification": "unreferenced"})
@@ -524,14 +529,22 @@ def _run_step(client: Any, command: str, params: dict[str, Any], entry: dict[str
         operation["compensations"].append(undo)
         state["operations"].append(operation)
         tx.save_journal(journal_path, journal)
+        # Journaled and undoable *before* any later check: once file.import has
+        # answered, the document already holds the layer, so a refusal further
+        # down must be able to remove it.
         try:
             node = client.tool("get_node", {"id": imported, "depth": 1})
         except Exception as error:  # noqa: BLE001 - an orphan must be journaled first
             raise tx.AssetFailure(command, str(error)) from error
         children = node.get("children") if isinstance(node, dict) else None
-        child = children[0].get("id") if children else None
+        if not children:
+            # An SVG with no geometry imports as an empty frame. That is a fact
+            # about the source, not a failure to retry: say so and stop.
+            raise tx.EmptySvgAsset(entry.get("asset"), imported)
+        child = children[0].get("id")
         if not isinstance(child, int) or isinstance(child, bool):
-            raise tx.AssetFailure(command, f"{entry.get('asset')}: imported SVG has no child")
+            raise tx.AssetFailure(command,
+                                  f"{entry.get('asset')}: imported SVG has no child")
         state["importedChild"] = child
         state["createdIds"].append(child)
         operation["createdIds"] = [imported, child]
@@ -626,6 +639,7 @@ def cmd_assets(args: argparse.Namespace, client_factory: Any = None) -> int:
     journal = tx.new_journal(args.exec_file, args.dry_run)
     results: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
     try:
         if not args.dry_run:
             previous = tx.load_journal(journal_path)
@@ -641,6 +655,22 @@ def cmd_assets(args: argparse.Namespace, client_factory: Any = None) -> int:
                 record = {"asset": entry.get("asset"), "responses": [], "status": "running"}
                 try:
                     _execute_asset(client, entry, args, record, state, journal, journal_path)
+                except tx.EmptySvgAsset as empty:
+                    # Nothing to place and nothing wrong: the source has no art.
+                    # Its import is still undone, but it is reported as skipped.
+                    skipped.append({"asset": entry.get("asset"),
+                                    "kind": "empty-source-svg",
+                                    "message": str(empty)})
+                    state["error"] = {"kind": "empty-source-svg", "command": "file.import",
+                                      "stage": "execute", "message": str(empty)}
+                    record["error"] = state["error"]
+                    try:
+                        tx.apply_compensations(client, state, journal, journal_path)
+                    except Exception as rollback_error:  # noqa: BLE001
+                        errors.append({"asset": entry.get("asset"),
+                                       **tx.error_record(rollback_error, "rollback", "rollback")})
+                    state["status"] = "skipped"
+                    record["status"] = "skipped"
                 except Exception as error:  # noqa: BLE001 - one asset never stops the report
                     classified = tx.error_record(error)
                     state["error"] = classified
@@ -667,16 +697,17 @@ def cmd_assets(args: argparse.Namespace, client_factory: Any = None) -> int:
         tx.save_journal(journal_path, journal)
         counts = {
             status: sum(1 for item in journal["assets"] if item["status"] == status)
-            for status in ("committed", "rolled_back", "rollback_incomplete",
+            for status in ("committed", "skipped", "rolled_back", "rollback_incomplete",
                            "rollback_failed", "failed")
         }
         report = {"status": journal["status"], "dryRun": args.dry_run,
                   "executed": len(results), "counts": counts,
-                  "results": results, "errors": errors,
+                  "results": results, "errors": errors, "skipped": skipped,
                   "journal": str(journal_path)}
         tx.save_json(result_path, report)
         print(json.dumps({"status": journal["status"], "dryRun": args.dry_run,
                           "executed": len(results), "errors": len(errors),
+                          "skipped": len(skipped),
                           "counts": counts, "journal": str(journal_path),
                           "result": str(result_path)}, indent=2))
     return {"pass": 0, "partial": 2, "fail": 1}[journal["status"]]
@@ -1368,7 +1399,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             "--scan", workdir / "dfs-scan.json",
             "--out", workdir / "figcraft-plan.json",
             "--build-spec", workdir / "build-spec.json",
-            "--asset-map", workdir / "asset-map.json", "--strict"]))
+            "--asset-map", workdir / "asset-map.json",
+            # The plan has to describe the tree the builder will create, and the
+            # builder keeps auto layout only for the refs in this list.
+            "--layout-filter", workdir / "layout-filter.json", "--strict"]))
 
         plan = load(workdir / "figcraft-plan.json")
         if plan.get("unresolved"):

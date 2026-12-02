@@ -30,6 +30,7 @@ Do not write one-off Python or shell snippets for artifact inspection, id mappin
 10. Do not emit a FigCraft node at `(0, 0)` for a node whose coordinates are unknown. Defer it to `unresolved`.
 11. Report measured render comparisons, not adjectives.
 12. Figma auto layout is emitted only for an explicit allowlist passed with `--layout-filter`. Enabling it globally reflows measured layers. Keep static coordinates for every other node.
+13. Placement is decided once, from the root down, and written into the plan and the spec. A node inside an auto-layout parent is positioned by that parent and carries no x/y of its own. Every other node carries the offset from its own parent box, because the Figma parent and the FigCraft parent are the same node. Never work the choice out per node: a `flex` class on a node whose parent was built static describes a parent that does not exist.
 
 ## Workflow
 
@@ -104,8 +105,23 @@ Inspect the scan summary first, then sample nodes with `--print-id <id>` or `--p
 python3 <skill>/scripts/dfs_to_plan.py \
   --scan /absolute/workdir/dfs-scan.json \
   --out /absolute/workdir/figcraft-plan.json \
-  --build-spec /absolute/workdir/build-spec.json
+  --build-spec /absolute/workdir/build-spec.json \
+  --layout-filter /absolute/workdir/layout-filter.json
 ```
+
+Pass the same `--layout-filter` the builder gets. The plan has to describe the tree that will be built, so the filter decides which nodes own auto layout here too.
+
+Every node gets a `placement`, and the spec records the same split under `layout`:
+
+| `placement` | Meaning |
+| --- | --- |
+| `flow` | Its parent lays it out. `x`, `y`, `width` and `height` are dropped, and any `absolute` flag with them. |
+| `absolute` | Placed by the offset from its own parent box. |
+| `fixed` | Not reachable from the root it was scanned under. Investigate before building. |
+
+The decision walks the tree breadth first from the root and hands each level the answer already made for the level above, so a child never reads its own classes in isolation. `layout.flexible` lists the nodes that still own a layout after the filter; a node can be in both `absolute` and `flexible` when it is placed itself but lays out its own children.
+
+Names are synced with what a layer shows. A text node keeps its Figma name unless that name only repeats the tag (`p`, `span`, `div`) or React's generated type (`Text`, `Paragraph 12`); then it takes its own text, cut at a word boundary to 60 characters. Layers with no name keep a unique, searchable one (`Text 1:4`, `Frame 1:5`). `dfs_to_plan.py` writes `name-sync.json` next to the plan with every rename and every layer that had no source name, and `summary.renamed` counts them.
 
 The plan contains only nodes whose primitive is an allowed direct type or `vector`. Unsupported types are hierarchy anchors in `containers`. Children attach to the nearest emitted ancestor. Nodes with missing coordinates land in `unresolved`. `dfs_to_plan.py` also writes `build-spec.json` with the exact FigCraft `type`, and annotates `asset-map.json` with `nodeRef`.
 
@@ -312,7 +328,8 @@ python3 <skill>/tests/test_asset_transactions.py
 | `assets/` | downloaded SVG/PNG assets |
 | `asset-map.json` | URL to local asset mapping |
 | `dfs-scan.json` | complete DFS node audit |
-| `figcraft-plan.json` | direct-primitive emission plan |
+| `figcraft-plan.json` | direct-primitive emission plan, with per-node `placement` |
+| `name-sync.json` | renamed layers and layers that had no Figma name |
 | `build-spec.json` | exact `create_node` type input |
 | `layout-filter.json` | Figma ref prefixes allowed to keep auto-layout props |
 | `build-direct-result.json` | Figma ref to FigCraft id map |

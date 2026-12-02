@@ -26,9 +26,10 @@ def dump(path: Path, data: object) -> None:
 class FakeClient:
     """Records commands and keeps just enough document state for tests."""
 
-    def __init__(self, fail_at=None, missing_ids=()):
+    def __init__(self, fail_at=None, missing_ids=(), empty_imports=0):
         self.fail_at = fail_at or {}
         self.missing_ids = set(missing_ids)
+        self.empty_imports = empty_imports
         self.nodes = {101: {"id": 101, "x": 10, "y": 20, "clip": False},
                       102: {"id": 102, "x": 0, "y": 0, "clip": False}}
         self.calls: list[tuple[str, dict]] = []
@@ -58,6 +59,13 @@ class FakeClient:
             root = 200 + sum(1 for call in self.calls
                              if call[0] == "run_command" and call[1]["command"] == "file.import") - 1
             child = root + 10000
+            if self.empty_imports > 0:
+                # A transparent source exports as an empty group: the import
+                # answers with a layer that holds nothing.
+                self.empty_imports -= 1
+                self.nodes[root] = {"id": root, "x": 0, "y": 0, "clip": True,
+                                    "children": []}
+                return {"ok": True, "id": root}
             self.nodes[root] = {"id": root, "x": 0, "y": 0, "clip": True,
                                 "children": [{"id": child}]}
             self.nodes[child] = {"id": child, "x": 0, "y": 0, "clip": True}
@@ -136,6 +144,31 @@ class TestAssetTransactions(unittest.TestCase):
         self.assertIsNotNone(asset["checkpoint"])
         self.assertEqual(asset["checkpoint"]["status"], "rolled_back")
         self.assertEqual(result["counts"]["rolled_back"], 1)
+
+    def test_empty_svg_is_skipped_not_failed(self) -> None:
+        """A source with no geometry is reported as skipped, and undone."""
+        client = FakeClient(empty_imports=1)
+        code, result, journal = self.run_assets([sequence()], client)
+        self.assertEqual(code, 0)
+        self.assertEqual(result["status"], "pass")
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(len(result["skipped"]), 1)
+        self.assertEqual(result["skipped"][0]["kind"], "empty-source-svg")
+        self.assertEqual(result["counts"]["skipped"], 1)
+        # The import still existed, so it must be gone again.
+        self.assertNotIn(200, client.nodes)
+        self.assertEqual([item["params"]["ids"] for item in client.commands("edit.delete")],
+                         [[200]])
+        # The placeholder is untouched: nothing replaced it.
+        self.assertIn(101, client.nodes)
+
+    def test_empty_svg_compensation_is_journaled_before_the_refusal(self) -> None:
+        """The undo record exists even though the check fails afterwards."""
+        client = FakeClient(empty_imports=1)
+        code, result, journal = self.run_assets([sequence()], client)
+        asset = journal["assets"][0]
+        self.assertEqual(asset["status"], "skipped")
+        self.assertEqual([item["status"] for item in asset["compensations"]], ["applied"])
 
     def test_partial_status_when_later_asset_fails(self) -> None:
         client = FakeClient(fail_at={"node.set": (4,)})

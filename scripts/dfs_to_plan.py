@@ -111,6 +111,83 @@ def geometry_of(node: dict[str, Any],
     return geometry, missing
 
 
+def resolve_layout(nodes: list[dict[str, Any]],
+                   layout_prefixes: list[str] | None = None) -> dict[str, list[str]]:
+    """Decide, parent first, which boxes are laid out by FigCraft and which are placed.
+
+    Figma and FigCraft have the same parent for every node, so a child that sits
+    in an auto layout parent belongs to that flow and must be emitted without
+    x/y. A node under a static parent has no flow to belong to and has to be
+    placed, so it carries the offset from its own parent box.
+
+    The walk is breadth first from the root and hands each child the decision
+    already made for its parent. Reading a node on its own cannot answer this:
+    a `flex` class on a node whose parent was built static describes a parent
+    that does not exist, and that is how a child ends up at its root coordinate.
+    """
+    by_id = {node["id"]: node for node in nodes}
+    parents = {node["id"]: node.get("parentId") for node in nodes}
+    children: dict[str, list[str]] = {ref: [] for ref in by_id}
+    roots: list[str] = []
+    for ref in sorted(by_id, key=lambda item: (by_id[item].get("dfsIndex", 0), item)):
+        parent = parents.get(ref)
+        if parent in children:
+            children[parent].append(ref)
+        else:
+            # A node whose parent is missing is a root: it still has to be
+            # placed, and nothing above it can decide where.
+            roots.append(ref)
+
+    flow: set[str] = set()
+    flexible: set[str] = set()
+    absolute: set[str] = set()
+    laid_out: dict[str, bool] = {}
+    level = list(roots)
+    while level:
+        following: list[str] = []
+        for ref in level:
+            node = by_id[ref]
+            parent = parents.get(ref)
+            mode, _ = layout_mode(node)
+            if layout_prefixes is not None and not _allowed_ref(ref, layout_prefixes):
+                # The build only keeps auto layout for allowlisted refs, so a
+                # node that lost its layout is not a flow parent here either.
+                mode = None
+            # A child sits in its parent's flow only if the parent owns one.
+            parent_flows = parent is not None and laid_out.get(parent, False)
+            if parent_flows and not layout_position(node, mode):
+                # The parent decides where this node goes, so it must not carry
+                # a coordinate of its own. It keeps any layout it declares for
+                # the children inside it.
+                flow.add(ref)
+            else:
+                # Nothing lays this node out: either no flow sits above it, or
+                # it takes itself out of that flow. It keeps the offset from its
+                # own parent box, which is the only place it can be drawn.
+                absolute.add(ref)
+            laid_out[ref] = bool(mode)
+            if mode:
+                flexible.add(ref)
+            following.extend(children.get(ref, []))
+        level = following
+    return {"flow": sorted(flow), "absolute": sorted(absolute),
+            "flexible": sorted(flexible)}
+
+
+def _allowed_ref(ref: str, prefixes: list[str]) -> bool:
+    return any(ref == prefix or ref.startswith(prefix + ";")
+               or ref.startswith(prefix + "/") for prefix in prefixes)
+
+
+def layout_position(node: dict[str, Any], parent_mode: str | None) -> str | None:
+    """How a child leaves its parent's auto layout, or None when it stays in it."""
+    if parent_mode is None:
+        return None
+    if str(first_value(node.get("position") or {}, "positionType") or "").lower() == "absolute":
+        return "absolute"
+    return None
+
+
 def values(group: dict[str, Any], key: str) -> list[Any]:
     entry = group.get(key)
     if isinstance(entry, dict):
@@ -433,6 +510,68 @@ def annotate_asset_map(scan: dict[str, Any], emitted: list[dict[str, Any]],
     return changed
 
 
+def layer_name(node: dict[str, Any]) -> str:
+    """Name the FigCraft layer from what the node shows, not from its ref.
+
+    Figma's own layer names are kept when they say something. Design context
+    often names a text node after its tag (`p`, `div`) or not at all; a layer
+    called `p` is found by nobody later, so text nodes are named by their
+    content instead.
+    """
+    name = str(node.get("name") or "").strip()
+    ref = node["id"]
+    if node.get("primitive") == "text":
+        content = text_label(node.get("text", {}).get("value", ""))
+        if content and (not name or name_is_generic(node, name)):
+            return content
+    if not name or name in (ref, node.get("rawId")):
+        kind = str(node.get("figmaType") or node.get("primitive") or "Layer").strip().lower()
+        return f"{kind.capitalize()} {ref}"
+    return name
+
+
+GENERIC_TAGS = {
+    "p", "span", "div", "a", "h1", "h2", "h3", "h4", "h5", "h6", "li",
+    "label", "strong", "em", "b", "i", "small", "td", "th", "button",
+}
+NAME_LIMIT = 60
+
+
+def name_is_generic(node: dict[str, Any], name: str) -> bool:
+    lowered = name.lower()
+    if lowered in GENERIC_TAGS and lowered == str(node.get("jsxTag") or "").lower():
+        return True
+    # React's generated layers read `Paragraph`, `Text` or `Frame 123`: a type
+    # with a counter, not a description of what is on the screen.
+    head = lowered.split(" ")[0]
+    rest = lowered[len(head):].strip()
+    return head in ("paragraph", "text", "span", "frame", "group", "container") and (
+        not rest or rest.isdigit())
+
+
+def text_label(value: Any) -> str:
+    collapsed = " ".join(str(value or "").split())
+    if len(collapsed) <= NAME_LIMIT:
+        return collapsed
+    cut = collapsed[:NAME_LIMIT].rsplit(" ", 1)[0] or collapsed[:NAME_LIMIT]
+    return f"{cut}…"
+
+
+def name_sync_report(build_nodes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Every layer whose FigCraft name differs from its Figma source name."""
+    renamed = [{"figmaRef": node["figmaRef"], "type": node["type"],
+                "sourceName": node.get("sourceName"), "name": node["name"]}
+               for node in build_nodes if node.get("nameRenamed")]
+    unnamed = [node["figmaRef"] for node in build_nodes if not node.get("sourceName")]
+    return {"version": 1, "renamed": renamed, "renamedCount": len(renamed),
+            "unnamedSourceCount": len(unnamed), "unnamedSource": unnamed}
+
+
+def plan_path_for(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 def scan_path_parent(scan: dict[str, Any]) -> str:
     return str(Path(scan.get("source", {}).get("scan", ".")).parent or ".")
 
@@ -443,8 +582,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", help="default <scan parent>/figcraft-plan.json")
     parser.add_argument("--build-spec", help="default <scan parent>/build-spec.json")
     parser.add_argument("--asset-map", help="default assetMap recorded in the scan")
+    parser.add_argument("--layout-filter",
+                        help="JSON list of figmaRef prefixes allowed to keep auto layout")
     parser.add_argument("--strict", action="store_true", help="exit 1 when any node is unresolved")
     args = parser.parse_args(argv)
+
+    # The plan describes the tree as built, so the same allowlist the builder
+    # receives decides which nodes own auto layout here too.
+    layout_prefixes: list[str] | None = None
+    if args.layout_filter:
+        layout_prefixes = json.loads(Path(args.layout_filter).read_text(encoding="utf-8"))
+        if not isinstance(layout_prefixes, list):
+            raise SystemExit("dfs_to_plan: --layout-filter must contain a JSON list")
 
     scan_path = Path(args.scan).resolve()
     scan = json.loads(scan_path.read_text(encoding="utf-8"))
@@ -488,7 +637,7 @@ def main(argv: list[str] | None = None) -> int:
             "depth": node["depth"],
             "dfsIndex": node.get("dfsIndex", 0),
             "kind": primitive,
-            "name": node.get("name") or node["id"],
+            "name": layer_name(node),
             "geometry": geometry,
             "visible": not node.get("hidden", False),
             "payload": payload_for(node),
@@ -521,9 +670,50 @@ def main(argv: list[str] | None = None) -> int:
     child_index = {child["dfsRef"]: index
                    for children in children_by_parent.values()
                    for index, child in enumerate(children)}
+
+    # FigCraft has to know, for each node, whether its box comes from its parent
+    # or from itself. The decision is made once, parent first, and written to
+    # both the plan and the spec so the builder never has to re-derive it.
+    layout = resolve_layout(nodes, layout_prefixes)
+    flow_refs = set(layout["flow"])
+    absolute_refs = set(layout["absolute"])
+    for item in emitted:
+        if item["dfsRef"] in flow_refs:
+            item["placement"] = "flow"
+        elif item["dfsRef"] in absolute_refs:
+            item["placement"] = "absolute"
+        else:
+            item["placement"] = "fixed"
+
+    # `absolute` and `sizingH` describe a box inside a parent flow, so a node
+    # keeps them only when its own parent is the one laying children out.
+    allowed_refs = set(flow_refs) | set(layout["flexible"])
     for item in emitted:
         node = by_id[item["dfsRef"]]
         kind = item["kind"]
+        parent_ref = node.get("parentId")
+        parent_flows = parent_ref in allowed_refs
+        if layout_prefixes is not None and not parent_flows:
+            # The build strips the parent's layout, so the keys that describe a
+            # box inside a flow would point at a parent that no longer has one.
+            node = dict(node, layout={}, alignment=dict(
+                (node.get("alignment") or {}),
+                **{"mainAlign": {"value": None}, "crossAlign": {"value": None}}))
+        properties = build_properties(node, by_id.get(parent_ref))
+        placement = item["placement"]
+        if placement == "flow":
+            # The parent lays this node out; keeping the measured box would
+            # fight its own flow and force an absolute override on every child.
+            for key in ("x", "y", "width", "height"):
+                item["geometry"].pop(key, None)
+            properties.pop("absolute", None)
+        elif placement == "absolute" and not parent_flows:
+            # Placed by its own offset inside a parent that has no flow: the
+            # offset alone already says where it sits, and the flag would ask
+            # for an auto layout parent that is not there.
+            properties.pop("absolute", None)
+        source_name = str(node.get("name") or "").strip()
+        label = layer_name(node)
         build_node = {
             "figmaRef": item["dfsRef"],
             "parentRef": item["parentRef"],
@@ -531,10 +721,13 @@ def main(argv: list[str] | None = None) -> int:
             "dfsIndex": item.get("dfsIndex", 0),
             "index": child_index.get(item["dfsRef"], 0),
             "type": DIRECT_FIGCRAFT_TYPES[kind],
-            "name": item["name"],
+            "name": label,
+            "sourceName": source_name or None,
+            "nameRenamed": bool(source_name) and label != source_name,
+            "placement": placement,
             "visible": item["visible"],
             "geometry": item["geometry"],
-            "properties": build_properties(node, by_id.get(node.get("parentId"))),
+            "properties": properties,
             "assets": [asset.get("var") for asset in node.get("assets", []) if asset.get("var")],
         }
         if kind == "vector" and node.get("vector", {}).get("path"):
@@ -559,6 +752,9 @@ def main(argv: list[str] | None = None) -> int:
             "emitted": len(emitted),
             "byPrimitive": {name: sum(1 for item in emitted if item["kind"] == name)
                             for name in ALLOWED_PRIMITIVES},
+            "placement": {name: sum(1 for item in emitted if item["placement"] == name)
+                          for name in ("flow", "absolute", "fixed")},
+            "renamed": sum(1 for node in build_nodes if node.get("nameRenamed")),
             "containers": len(containers),
             "unresolved": len(unresolved),
         },
@@ -567,16 +763,20 @@ def main(argv: list[str] | None = None) -> int:
         "version": 1,
         "target": {"rootId": root_ref, "nodeId": root_ref},
         "coordinateSpace": "root-relative",
+        "layout": layout,
+        "layoutPrefixes": layout_prefixes,
         "nodes": build_nodes,
         "warnings": [f"{item['dfsRef']}: unresolved {','.join(item['missing']) or 'payload'}" for item in unresolved],
     }
-
     out = Path(args.out).resolve() if args.out else scan_path.parent / "figcraft-plan.json"
     build_out = Path(args.build_spec).resolve() if args.build_spec else scan_path.parent / "build-spec.json"
-    for path, value in ((out, plan), (build_out, build_spec)):
+    names_out = plan_path_for(out.parent / "name-sync.json")
+    for path, value in ((out, plan), (build_out, build_spec),
+                        (names_out, name_sync_report(build_nodes))):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps({"plan": str(out), "buildSpec": str(build_out),
+                      "nameSync": str(names_out),
                       "assetRefsUpdated": asset_refs_updated, "summary": plan["summary"]}, indent=2))
     if args.strict and unresolved:
         return 1

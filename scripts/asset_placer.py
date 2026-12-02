@@ -116,7 +116,32 @@ def svg_metrics(path):
         "height": float(height.group(1)) if height else None,
         "viewBox": viewbox.group(1) if viewbox else None,
         "inkBoundsEstimate": bounds,
+        "paints": bool(numbers) or bool(re.search(r"<(path|rect|circle|ellipse|line|polyline|polygon)\b", text)),
     }
+
+
+def svg_viewbox_mismatch(metrics, width, height):
+    """The scale a source SVG rescales by, when its viewBox is not its box.
+
+    Figma exports an icon at the size of the node it came from, so a viewBox
+    that disagrees with the node means the export was made from a different
+    frame. Setting the node's width/height then stretches the art.
+    """
+    if not metrics:
+        return None
+    viewbox = metrics.get("viewBox")
+    if not viewbox:
+        return None
+    numbers = [float(value) for value in re.findall(r"-?\d+(?:\.\d+)?", viewbox)]
+    if len(numbers) != 4:
+        return None
+    vw, vh = numbers[2], numbers[3]
+    if vw <= 0 or vh <= 0 or not width or not height:
+        return None
+    if abs(vw / vh - width / height) < 0.01:
+        return None
+    return {"viewBox": [vw, vh], "box": [width, height],
+            "scale": [width / vw, height / vh]}
 
 
 def is_placement_ref(plan, ref):
@@ -455,6 +480,20 @@ def build_commands(workdir, plan, ids, assets, mode, layout=None,
                     if key in geometry:
                         relative[key] = geometry[key]
                 metrics = svg_metrics(path)
+                if metrics and metrics.get("paints") is False:
+                    # A fully transparent source exports as an empty group.
+                    # Importing it would create a frame with nothing in it.
+                    skipped.append({"asset": name,
+                                    "reason": "empty-source-svg: no geometry to place"})
+                    continue
+                mismatch = svg_viewbox_mismatch(metrics, relative.get("width"),
+                                                relative.get("height"))
+                if mismatch:
+                    skipped.append({"asset": name,
+                                    "reason": f"viewBox {mismatch['viewBox']} does not match "
+                                              f"box {mismatch['box']}: the export and the "
+                                              f"node disagree"})
+                    continue
                 reparent_params = {"ids": ["$imported"], "parent": parent}
                 node_index = asset.get("nodeIndex")
                 if node_index is None:

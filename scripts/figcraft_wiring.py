@@ -1336,6 +1336,91 @@ def plan_repair(args: argparse.Namespace, workdir: Path, report_path: Path,
                       "geometry --refresh --strict"]}
 
 
+def child_relative_spec(spec: dict[str, Any], root_id: int,
+                        ids: dict[str, int]) -> dict[str, Any]:
+    """Respell every child position inside the frame actually created.
+
+    The build sends a spec node's `x`/`y` straight to `create_node`, and
+    FigCraft reads them as relative to the parent frame. A root-relative spec
+    therefore only lands children correctly while the root box sits at the
+    spec's own origin. Moving the root afterwards (a reused frame, a file whose
+    frames sit elsewhere on the page) keeps the box but breaks every child by
+    the page delta, so the positions are recomputed from the ids that exist.
+
+    A node whose parent id is unknown keeps its spec position rather than
+    guessing; that layer is already reported as missing by the build.
+    """
+    if not isinstance(root_id, int) or not ids:
+        return spec
+    with Client(client_name="figma-to-figcraft-run-place") as client:
+        tree = client.tool("get_node", {"id": root_id, "depth": 0})
+    bounds = tree.get("absoluteBounds") if isinstance(tree, dict) else None
+    if not isinstance(bounds, dict):
+        raise RuntimeError(f"root {root_id} has no absoluteBounds")
+    cell: dict[str, tuple[float, float]] = {}
+
+    def walk(node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        box = node.get("absoluteBounds") if isinstance(node.get("absoluteBounds"), dict) else {}
+        ref = canonical_ref(node.get("figmaRef") or "")
+        if node.get("id") in ids.values() and box.get("x") is not None:
+            for spec_ref, layer_id in ids.items():
+                if layer_id == node.get("id"):
+                    cell[spec_ref] = (float(box["x"]), float(box["y"]))
+                    break
+        elif ref and box.get("x") is not None:
+            cell[ref] = (float(box["x"]), float(box["y"]))
+        for child in node.get("children") or []:
+            walk(child)
+
+    walk(tree)
+    origin = (float(bounds["x"]), float(bounds["y"]))
+    shifted = copy.deepcopy(spec)
+    moved = 0
+    for node in shifted.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        ref = canonical_ref(node.get("figmaRef") or "")
+        parent_ref = canonical_ref(node.get("parentRef") or "")
+        geometry = node.get("geometry") or {}
+        if ref not in cell or not parent_ref:
+            continue
+        parent_box = cell.get(parent_ref)
+        if parent_box is None:
+            parent_id = ids.get(parent_ref)
+            parent_box = origin if parent_id == root_id else None
+        if parent_box is None:
+            continue
+        x = round(cell[ref][0] - parent_box[0], 3)
+        y = round(cell[ref][1] - parent_box[1], 3)
+        if (x, y) != (geometry.get("x"), geometry.get("y")):
+            moved += 1
+        geometry["x"], geometry["y"] = x, y
+        node["geometry"] = geometry
+    shifted["repositionedChildren"] = moved
+    return shifted
+
+
+def reusable_root(client, page_id: int) -> dict[str, Any] | None:
+    """The frame a rerun should rebuild into instead of adding another one.
+
+    Test runs used to leave their frame behind, so a document accumulated one
+    stacked `Page` per run. Reusing the frame keeps the page as it was left:
+    same place, same size, children replaced.
+    """
+    document = client.tool("inspect_document", {})
+    for page in document.get("pages") or []:
+        if page.get("id") != page_id:
+            continue
+        frames = [child for child in page.get("children") or []
+                  if isinstance(child, dict) and child.get("type") == "FRAME"]
+        if not frames:
+            return None
+        return max(frames, key=lambda frame: frame.get("id") or 0)
+    return None
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     workdir = Path(args.workdir).expanduser().resolve()
     home = Path.home().resolve()
@@ -1470,14 +1555,51 @@ def cmd_run(args: argparse.Namespace) -> int:
                   "--spec-out", "build-spec.json", "--layout-filter", "layout-filter.json"]
         record("prepare", run_script(CLI, [
             "prepare", *common, "--offset-x", args.offset_x, "--offset-y", args.offset_y]))
+
+        # Reuse the frame a previous run built instead of appending another one
+        # beside it: a rerun has to leave the page where it found it.
+        reuse = not getattr(args, "fresh_frame", False)
+        target = None
+        if reuse:
+            with Client(client_name="figma-to-figcraft-run-reuse") as client:
+                target = reusable_root(client, page_id)
+        if isinstance(target, dict) and isinstance(target.get("id"), int):
+            root_id = target["id"]
+            report["reusedRootId"] = root_id
+            report["steps"].append({"step": "reuse_root",
+                                    "result": {"id": root_id, "name": target.get("name")}})
+            with Client(client_name="figma-to-figcraft-run-clear") as client:
+                client.tool("run_command", {"command": "transform.moveTo",
+                                            "params": {"ids": [root_id],
+                                                       "x": args.offset_x,
+                                                       "y": args.offset_y}})
+                cleared = client.tool("run_command", {"command": "edit.delete",
+                                                      "params": {"ids": [root_id]}})
+            report["steps"].append({"step": "clear_root", "result": cleared})
+            # The frame is gone, so its id can only be reused, not referenced:
+            # top-level nodes go back to the page and take the frame's place.
+            inside = page_id
+        else:
+            inside = page_id
+
         record("build", run_script(CLI, [
-            "build", *common, "--root-id", page_id]))
+            "build", *common, "--root-id", inside]))
 
         build_result = load(workdir / "build-direct-result.json")
-        root_id = collect_ids(build_result).get(root_ref(spec))
+        created = collect_ids(build_result)
+        root_id = created.get(root_ref(spec))
         if not isinstance(root_id, int):
             raise ValueError("build result has no id for the root frame")
         report["rootId"] = root_id
+
+        # Children are rebuilt inside whatever frame now exists at that id, so
+        # their coordinates have to be the frame's, not the spec's. Writing them
+        # back keeps plan, asset placement and verify reading the same numbers
+        # the build used.
+        spec = child_relative_spec(spec, root_id, created)
+        dump(workdir / "build-spec.json", spec)
+        report["steps"].append({"step": "reposition_children",
+                                "result": {"moved": spec.get("repositionedChildren", 0)}})
 
         record("asset_plan", run_script(CLI, [
             "plan", *common, "--offset-x", args.offset_x, "--offset-y", args.offset_y,

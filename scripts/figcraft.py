@@ -156,8 +156,13 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--node-id", required=True)
     run.add_argument("--figcraft-page-id", type=int,
                      help="default: current FigCraft page from inspect_document")
-    run.add_argument("--offset-x", type=float, default=0.0)
+    run.add_argument("--offset-x", type=float, default=0.0,
+                     help="page x of the ported frame (default 0; a rerun puts the "
+                          "frame back here, it never piles a new one beside it)")
     run.add_argument("--offset-y", type=float, default=0.0)
+    run.add_argument("--fresh-frame", action="store_true",
+                     help="build a new frame instead of rebuilding into the one a "
+                          "previous run left on the page")
     run.add_argument("--session-id",
                      help="optional Figma session; retried fresh if acquisition fails")
     run.add_argument("--page-id", type=int,

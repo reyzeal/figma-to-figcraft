@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -234,6 +235,95 @@ def color_value(value: Any) -> Any:
     return COLOR_ALIASES.get(text.lower(), value)
 
 
+SHADOW_LENGTH = r"(-?\d+(?:\.\d+)?)(px)?"
+
+
+def shadow_length(text: str | None) -> Any:
+    if not text:
+        return 0
+    number_ = float(str(text).strip().removesuffix("px"))
+    return int(number_) if number_ == int(number_) else number_
+
+
+SHADOW_LAYER = re.compile(
+    rf"(?P<x>{SHADOW_LENGTH})\s+(?P<y>{SHADOW_LENGTH})\s+"
+    rf"(?P<blur>{SHADOW_LENGTH})(?:\s+(?P<spread>{SHADOW_LENGTH}))?"
+    rf"(?:\s+(?P<color>#[0-9a-fA-F]{{3,8}}|rgba?\([^)]*\)|hsla?\([^)]*\)|[a-z]+))?")
+SHADOW_INSET = re.compile(r"\binset\b")
+
+
+def rgba_hex(color: str) -> str:
+    """Figma-style #RRGGBBAA, the one colour form FigCraft paints."""
+    text = color.strip()
+    if text.startswith("#"):
+        return color_value(text)
+    match = re.match(r"rgba?\(([^)]+)\)", text)
+    if not match:
+        # A bare `white` shadow colour is a ring, and painting it black draws a
+        # hard edge where the design draws a gap.
+        alias = COLOR_ALIASES.get(text.lower()) or text
+        if len(alias) == 7 and alias.startswith("#"):
+            return alias + "FF"
+        return alias if len(alias) == 9 and alias.startswith("#") else "#000000FF"
+    parts = [part.strip() for part in match.group(1).split(",")]
+    try:
+        rgb = [max(0, min(255, int(round(float(part)))))
+               for part in parts[:3]]
+    except ValueError:
+        return "#000000FF"
+    alpha = 1.0
+    if len(parts) > 3:
+        try:
+            alpha = float(parts[3])
+        except ValueError:
+            alpha = 1.0
+    elif len(parts) == 2:
+        try:
+            alpha = float(parts[1].rstrip("%")) / 100
+        except ValueError:
+            alpha = 1.0
+    alpha = max(0.0, min(1.0, alpha))
+    return "#%02X%02X%02X%02X" % (*rgb, int(round(alpha * 255)))
+
+
+def shadow_effects(values_: list[Any]) -> list[dict[str, Any]]:
+    """Tailwind `shadow-[…]` spellings to the effects array FigCraft paints.
+
+    A ring (`0 0 0 2px white`) is a drop shadow with spread and no offset, and
+    a ring plus a lift is exactly the pair of shadows the source wrote. Skipping
+    either drops the only thing separating a knob or a badge from the surface
+    behind it, so an unparsable layer is reported by returning nothing at all
+    rather than by painting half the set.
+    """
+    effects: list[dict[str, Any]] = []
+    for entry in values_:
+        inset = False
+        text = str(entry.get("value") if isinstance(entry, dict) else entry)
+        plain = text.strip()
+        if "[" in plain and plain.endswith("]"):
+            plain = plain[plain.index("[") + 1:-1]
+        elif plain.startswith(("shadow-", "drop-shadow-")):
+            plain = plain.split("-", 1)[1]
+        if plain in ("", "default"):
+            effects.append({"type": "dropShadow", "color": "#0000001A",
+                            "offset": [0, 1], "radius": 2, "spread": 0})
+            continue
+        for layer in re.split(r",(?![^(]*\))", plain.replace("_", " ")):
+            match = SHADOW_LAYER.search(layer)
+            if not match:
+                return []
+            effect: dict[str, Any] = {
+                "type": "innerShadow" if inset or SHADOW_INSET.search(layer) else "dropShadow",
+                "color": rgba_hex(match.group("color") or "rgba(0,0,0,0.1)"),
+                "offset": [shadow_length(match.group("x")),
+                           shadow_length(match.group("y"))],
+                "radius": shadow_length(match.group("blur")),
+                "spread": shadow_length(match.group("spread")),
+            }
+            effects.append(effect)
+    return effects
+
+
 def radius_value(value: Any) -> Any:
     if isinstance(value, dict):
         if "all" in value:
@@ -358,6 +448,11 @@ def resizing_properties(node: dict[str, Any], parent: dict[str, Any] | None) -> 
                 props.setdefault("textAutoResize", "widthAndHeight")
         if "textAutoResize" not in props and ("sizingH" in props or "sizingV" in props):
             props["textAutoResize"] = "none"
+        if str(first_value(layout, "whiteSpace") or "").lower() == "nowrap":
+            # The scan rounds the measured advance width down to a whole pixel,
+            # and a one-line label that is 0.06px short of its own run wraps at
+            # the last word. One pixel of slack keeps the line the source drew.
+            props["nowrapSlack"] = 1
     return props
 
 
@@ -426,6 +521,115 @@ def payload_for(node: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def absolute_child(node: dict[str, Any]) -> bool:
+    """True when Figma places this layer by its own offset, not by a parent flow."""
+    position = str(first_value(node.get("position", {}), "positionType") or "")
+    if position.lower() == "absolute":
+        return True
+    # The build spec keeps the decided flag, not the raw class, so a spec node
+    # is read through `properties` as well as through its scan payload.
+    for group in (node.get("properties"), node.get("props")):
+        if isinstance(group, dict) and group.get("absolute") is True:
+            return True
+    return False
+
+
+def stencil_clip_refs(nodes: dict[str, dict[str, Any]],
+                      children_by_parent: dict[str | None, list[dict[str, Any]]],
+                      emitted_refs: set[str],
+                      geometry_of_ref: Any = None) -> set[str]:
+    """Parents FigCraft would clip although Figma paints the child outside them.
+
+    FigCraft frames clip their children by default, so an unset `clip` is a crop.
+    Figma's own `clipsContent` is not in the metadata, and the layer that hosts
+    an overlapping badge is often the one layer whose child must escape: the
+    unread badge of a 36x36 icon button is 20x19 at x=26, i.e. it starts 10px
+    past the button. Clipping it there cuts the pill and the digit with it,
+    which reads as a misplacement rather than a wrong flag, so a parent whose
+    child genuinely overflows it gets `clip: false` and the overlap is kept.
+    """
+    stencils: set[str] = set()
+
+    def box_of(ref: str | None) -> dict[str, Any]:
+        # Scan nodes carry their payload; build-spec nodes carry their box under
+        # `geometry`. Reading only one of the two silently found no overflow at
+        # all, which is indistinguishable from "nothing needs unclipping".
+        node = nodes.get(ref) or {}
+        if geometry_of_ref is not None:
+            return geometry_of_ref(node) or {}
+        return node.get("geometry") or {}
+
+    for parent_ref, children in children_by_parent.items():
+        if parent_ref is None:
+            continue
+        parent_geometry = box_of(parent_ref)
+        try:
+            px = float(parent_geometry.get("absX", 0.0))
+            py = float(parent_geometry.get("absY", 0.0))
+            pw = float(parent_geometry.get("width", 0.0))
+            ph = float(parent_geometry.get("height", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if not pw or not ph:
+            continue
+
+        def escapes(ref: str, ax: float, ay: float, aw: float, ah: float,
+                    depth: int = 0) -> bool:
+            """Whether `ref` or any descendant paints outside the given box."""
+            if depth > 12:
+                return False
+            for grandchild in children_by_parent.get(ref, []):
+                node_ = nodes.get(grandchild["dfsRef"]) or {}
+                if node_.get("hidden"):
+                    continue
+                box = box_of(grandchild["dfsRef"])
+                if box.get("absX") is None:
+                    continue
+                if not absolute_child(node_):
+                    continue
+                try:
+                    cx = float(box["absX"])
+                    cy = float(box.get("absY", 0.0))
+                    cw = float(box.get("width", 0.0))
+                    ch = float(box.get("height", 0.0))
+                except (TypeError, ValueError):
+                    continue
+                if (cx < ax - 0.5 or cy < ay - 0.5
+                        or cx + cw > ax + aw + 0.5 or cy + ch > ay + ah + 0.5):
+                    return True
+                if escapes(grandchild["dfsRef"], cx, cy, cw, ch, depth + 1):
+                    return True
+            return False
+        for child in children:
+            child_node = nodes.get(child["dfsRef"]) or {}
+            child_geometry = box_of(child["dfsRef"])
+            if child_node.get("hidden") or child_geometry.get("absX") is None:
+                continue
+            # An escaping grandchild escapes the grandparent too: a badge hosted
+            # by a button that fits its container exactly still leaves the
+            # container, and the container's clip is what crops it.
+            if escapes(child["dfsRef"], px, py, pw, ph):
+                stencils.add(parent_ref)
+                break
+            # An absolute child is the one Figma lets sit outside its parent;
+            # a flow child that overflows means the measurement is wrong, and
+            # clipping it is the honest way to show that.
+            if not absolute_child(child_node):
+                continue
+            try:
+                cx = float(child_geometry["absX"])
+                cy = float(child_geometry.get("absY", 0.0))
+                cw = float(child_geometry.get("width", 0.0))
+                ch = float(child_geometry.get("height", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if (cx < px - 0.5 or cy < py - 0.5
+                    or cx + cw > px + pw + 0.5 or cy + ch > py + ph + 0.5):
+                stencils.add(parent_ref)
+                break
+    return stencils
+
+
 def build_properties(node: dict[str, Any], parent: dict[str, Any] | None = None) -> dict[str, Any]:
     payload = payload_for(node)
     fill = payload["fill"]
@@ -437,6 +641,11 @@ def build_properties(node: dict[str, Any], parent: dict[str, Any] | None = None)
     blend = first_value(appearance, "blendMode")
     if blend is not None:
         properties["blend"] = blend
+    # Spread rings and knob lifts sit on frames as often as on text, and a
+    # badge whose ring is dropped loses its only edge against the page.
+    effects = shadow_effects(payload["effects"].get("shadow", []))
+    if effects:
+        properties["effects"] = effects
 
     if node["primitive"] == "text":
         properties.update({
@@ -719,11 +928,22 @@ def main(argv: list[str] | None = None) -> int:
     # alone strips every root's layout as soon as a whole port is placed, which
     # is the case with no layout refs at all.
     flow_parents = set(flow_refs) | set(layout["flexible"])
+    nodes_by_ref = {node["id"]: node for node in nodes}
+    scan_children: dict[str | None, list[dict[str, Any]]] = {}
+    for node in nodes:
+        scan_children.setdefault(node.get("parentId"), []).append({"dfsRef": node["id"]})
+    # Every node the scan holds is a candidate host, not only the emitted ones:
+    # a container that is merged into its parent can still be the box a badge
+    # escapes, and skipping it is how the crop came back unnoticed.
+    no_clip = stencil_clip_refs(nodes_by_ref, scan_children, emitted_refs,
+                                geometry_of_ref=lambda node: geometry_of(node, by_id)[0]
+                                if node else {})
     for item in emitted:
         node = by_id[item["dfsRef"]]
         kind = item["kind"]
         parent_ref = node.get("parentId")
         parent_flows = parent_ref is not None and parent_ref in flow_parents
+        original_layout = node.get("layout") or {}
         # A root has no parent to point at: its own layout is what its children
         # flow in, so the keys that describe it are its own, not its parent's —
         # and an allowlist that strips every frame cannot take that away, or a
@@ -738,7 +958,19 @@ def main(argv: list[str] | None = None) -> int:
             node = dict(node, layout={}, alignment=dict(
                 (node.get("alignment") or {}),
                 **{"mainAlign": {"value": None}, "crossAlign": {"value": None}}))
+        # Whether a label wraps is about its own box, not about the layout its
+        # parent lost: clearing the layout above would otherwise hide the
+        # nowrap marker and the run wraps at the last word.
+        nowrap_probe = dict(node, layout=original_layout)
         properties = build_properties(node, by_id.get(parent_ref))
+        if not properties.get("nowrapSlack"):
+            nowrap_slack = build_properties(nowrap_probe, by_id.get(parent_ref)).get("nowrapSlack", 0)
+        else:
+            nowrap_slack = properties.pop("nowrapSlack", 0)
+        properties.pop("nowrapSlack", None)
+        # The emitted item's own box, not the node's: `item["geometry"]` is the
+        # box this build node will keep, and a sibling's width is not it.
+        measured_width = (item.get("geometry") or {}).get("width")
         placement = item["placement"]
         if placement == "flow":
             # The parent lays this node out; keeping the measured box would
@@ -746,11 +978,24 @@ def main(argv: list[str] | None = None) -> int:
             for key in ("x", "y", "width", "height"):
                 item["geometry"].pop(key, None)
             properties.pop("absolute", None)
+            if nowrap_slack:
+                # A flow label still needs a box wide enough for its own run:
+                # with the width gone, one pixel short is a wrapped line.
+                item["geometry"]["width"] = float(measured_width or 0) + nowrap_slack
         elif placement == "absolute" and not parent_flows:
             # Placed by its own offset inside a parent that has no flow: the
             # offset alone already says where it sits, and the flag would ask
             # for an auto layout parent that is not there.
             properties.pop("absolute", None)
+        if nowrap_slack and "width" in item["geometry"]:
+            # A one-line label keeps a pixel of slack on its own box, in either
+            # placement: the measured advance is rounded down, and a box that
+            # is 0.06px short wraps at the last word.
+            item["geometry"]["width"] = float(measured_width or 0) + nowrap_slack
+        if parent_ref in no_clip or item["dfsRef"] in no_clip:
+            # A frame clips unless told otherwise, and this one hosts art that
+            # Figma paints past its own box.
+            properties["clip"] = False
         if kind != "text" and not properties.get("layout"):
             # Hug and fill are answered by an auto layout. Without one the box
             # is whatever the measured geometry says, and passing the keyword
@@ -773,6 +1018,8 @@ def main(argv: list[str] | None = None) -> int:
             "visible": item["visible"],
             "geometry": item["geometry"],
             "properties": properties,
+            "position": dict(node.get("position", {})),
+            "hidden": bool(node.get("hidden", False)),
             "assets": [asset.get("var") for asset in node.get("assets", []) if asset.get("var")],
         }
         if kind == "vector" and node.get("vector", {}).get("path"):

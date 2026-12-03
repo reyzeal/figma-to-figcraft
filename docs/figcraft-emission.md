@@ -120,7 +120,7 @@ Review `asset-coordinate-fixes.json` before applying. An asset with `status: "do
 
 ## Verification
 
-Render the FigCraft result and the Figma reference at the same target width from `raw/fetch.json`. Record numbers in `<workdir>/verify.json`:
+Render the FigCraft result and the Figma reference at the same target width from `raw/fetch.json`. `fetch` asks Figma for `maxDimension` = `--target-width`, so `reference.png` is 1:1 with the export; a reference captured without it is capped at 1024 px on the long edge and every downstream number then compares two scales. Verify the two sizes match (`pixel_probe.py` reports them) before trusting a score. Record numbers in `<workdir>/verify.json`:
 
 - root `figcraft_compare_design` score and mismatched node ids.
 - `figcraft_compare_design_mask` score for each fixed ancestor.
@@ -154,3 +154,4 @@ Fix the scan or emission rule that produced the mismatch. Re-run `dfs_scan.py` a
 - `unsupported-primitive`: the source type has no direct counterpart. Keep it in `containers` and report it; do not approximate it with a frame.
 - `Fill needs an auto layout parent`: strip `sizingH`, `sizingV` and `absolute` from children of static parents, or allowlist the parent.
 - `unsupported image: unrecognized image format`: SVG was sent to `image.place`. Use `file.import` plus `node.reparent`, and set absolute coordinates after reparenting.
+- `icon art clipped at its own corner`: the imported frame clips the art with its own bounds, which are the SVG's populated bounds and can start at -0.5 (Figma exports stroke icons with a half-pixel bleed). The placers set `clip: false` on the imported wrapper unless the source is a rounded avatar wrapper; anything drawn as a crop needs the source's own `clipPath` to decide it.

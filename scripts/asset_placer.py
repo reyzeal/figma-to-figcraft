@@ -431,6 +431,49 @@ def ink_steps(path, metrics):
                                                           "color": color}]}}]
 
 
+def ink_box(path, relative):
+    """The box the imported art should keep inside its wrapper.
+
+    `file.import` places the artwork at its own ink bounds: an icon drawn
+    12x12 inside a 16 viewBox arrives as a 12x12 group at (2,2). Overwriting
+    that with the node's 16x16 box stretches a centred glyph to the edges and
+    its sub-paths land in the wrong quadrants, which reads as a broken icon
+    rather than a misplaced one. Keep the imported box whenever it is smaller
+    than the wrapper; only fall back to the wrapper for art that fills it.
+    """
+    metrics = (svg_metrics(path) or {}).get("inkBoundsEstimate") or {}
+    ink_width, ink_height = metrics.get("width"), metrics.get("height")
+    width, height = relative.get("width"), relative.get("height")
+    if not isinstance(ink_width, (int, float)) or not isinstance(ink_height, (int, float)):
+        return {"x": 0.0, "y": 0.0, "width": width, "height": height}
+    if not ink_width or not ink_height:
+        return {"x": 0.0, "y": 0.0, "width": width, "height": height}
+    if isinstance(width, (int, float)) and width and ink_width > width + 0.5:
+        return {"x": 0.0, "y": 0.0, "width": width, "height": height}
+    if isinstance(height, (int, float)) and height and ink_height > height + 0.5:
+        return {"x": 0.0, "y": 0.0, "width": width, "height": height}
+    return {"x": metrics.get("x", 0.0) or 0.0,
+            "y": metrics.get("y", 0.0) or 0.0,
+            "width": ink_width, "height": ink_height}
+
+
+def wrapper_clip(path, radius, geometry):
+    """Whether the icon's frame may clip the imported art.
+
+    `file.import` builds a frame around the art whose own clip flag is on, and
+    FigCraft's renderer applies it with the frame's own bounds — which are the
+    SVG's populated bounds, not the node's box. Figma exports a stroke icon
+    with a half-pixel of bleed on every side (a 18 px bell arrives with ink at
+    -0.5), so a frame anchored at the node's corner chops the left and top of
+    the glyph. Rounding the wrapper does not matter; the clip does.
+    """
+    ink = (svg_metrics(path) or {}).get("inkBoundsEstimate")
+    bleeds = bool(ink) and (ink.get("x", 0) < 0 or ink.get("y", 0) < 0)
+    if bleeds:
+        return False
+    return bool(isinstance(radius, (int, float)) and radius and geometry)
+
+
 def build_commands(workdir, plan, ids, assets, mode, layout=None,
                    layout_prefixes=None):
     """Return placement commands and every asset that cannot be placed."""
@@ -438,7 +481,7 @@ def build_commands(workdir, plan, ids, assets, mode, layout=None,
     skipped = []
     for name, asset in sorted(assets.items()):
         status = asset.get("status")
-        if status not in ("downloaded", "cached"):
+        if asset.get("status") not in ("downloaded", "cached"):
             skipped.append({"asset": name, "reason": f"status {status}"})
             continue
         path = os.path.join(workdir, asset["path"])
@@ -523,10 +566,9 @@ def build_commands(workdir, plan, ids, assets, mode, layout=None,
                         {"command": "node.reparent",
                          "params": reparent_params},
                         {"command": "node.set", "params": {
-                            "id": "$importedChild", "x": 0.0, "y": 0.0,
-                            "clip": False,
-                            "width": relative.get("width"),
-                            "height": relative.get("height"),
+                            "id": "$importedChild",
+                            "clip": wrapper_clip(path, radius, geometry),
+                            **ink_box(path, relative),
                         }},
                         {"command": "node.set", "params": relative},
                         *ink_steps(path, metrics),

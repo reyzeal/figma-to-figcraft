@@ -84,6 +84,22 @@ def download_screenshot(screenshot_text: Path, destination: Path) -> None:
     raise SystemExit(f"no image_url in {screenshot_text}")
 
 
+def screenshot_request(node: str, session: str, file_key: str,
+                       target_width: float | None) -> dict:
+    """Ask for a screenshot wide enough to compare 1:1 with the export.
+
+    Without `maxDimension`, Figma caps the image at 1024 px on its long edge.
+    The FigCraft export always uses the design's own width, so a 1280 px frame
+    came back as a 1024 px reference and every verify step compared two
+    different scales. `maxDimension` is the longest edge, so a taller-than-wide
+    frame needs the frame height for the comparison to stay 1:1.
+    """
+    request = {"nodeId": node, "sessionId": session, "fileKey": file_key}
+    if target_width:
+        request["maxDimension"] = int(round(float(target_width)))
+    return request
+
+
 def session_id_from(text: str) -> str:
     try:
         value = json.loads(text)
@@ -126,8 +142,8 @@ def cmd_fetch(opts: argparse.Namespace) -> None:
         "clientFrameworks": "react",
     }
     figma_call(workdir, "get_design_context", context_args, raw / "design-context.txt")
-    figma_call(workdir, "get_screenshot", {"nodeId": node, "sessionId": session,
-                                            "fileKey": opts.file_key},
+    figma_call(workdir, "get_screenshot",
+               screenshot_request(node, session, opts.file_key, opts.target_width),
                raw / "screenshot.txt")
     download_screenshot(raw / "screenshot.txt", workdir / "reference.png")
     write_json(raw / "fetch.json", {

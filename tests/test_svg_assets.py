@@ -25,6 +25,12 @@ xmlns="http://www.w3.org/2000/svg">
 </svg>
 '''
 
+BLEEDING = '''<svg width="18" height="18" viewBox="0 0 18 18" fill="none" \
+xmlns="http://www.w3.org/2000/svg">
+<path d="M-0.5 9C-0.5 6 3 3 9 3C15 3 17.5 6 17.5 9Z" stroke="#0A0A0A"/>
+</svg>
+'''
+
 
 class TestSourceSvgPreflight(unittest.TestCase):
     def setUp(self) -> None:
@@ -63,6 +69,20 @@ class TestSourceSvgPreflight(unittest.TestCase):
     def test_unknown_metrics_never_raise(self) -> None:
         self.assertIsNone(asset_placer.svg_metrics(self.dir / "absent.svg"))
         self.assertIsNone(asset_placer.svg_viewbox_mismatch(None, 10, 10))
+
+    def test_negative_ink_bleed_does_not_clip_the_wrapper(self) -> None:
+        # Figma exports a stroke icon with a half-pixel bleed: the bell's path
+        # starts at -0.5, so a wrapper clipping to its own bounds eats the
+        # left and top of the glyph.
+        metrics = asset_placer.svg_metrics(self.write("bell.svg", BLEEDING))
+        self.assertLess(metrics["inkBoundsEstimate"]["x"], 0)
+        self.assertFalse(asset_placer.wrapper_clip(self.dir / "bell.svg", 12, {"width": 18}))
+
+    def test_rounded_wrapper_still_clips_without_bleed(self) -> None:
+        metrics = asset_placer.svg_metrics(self.write("drawn.svg", DRAWN))
+        self.assertIsNone(metrics["inkBoundsEstimate"])
+        self.assertTrue(asset_placer.wrapper_clip(self.dir / "drawn.svg", 9999, {"width": 18}))
+        self.assertFalse(asset_placer.wrapper_clip(self.dir / "drawn.svg", None, {"width": 18}))
 
 
 if __name__ == "__main__":

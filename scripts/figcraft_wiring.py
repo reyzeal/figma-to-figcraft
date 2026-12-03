@@ -36,6 +36,7 @@ SCRIPTS = Path(__file__).resolve().parent
 CLI = SCRIPTS / "figcraft.py"
 sys.path.insert(0, str(SCRIPTS))
 
+import asset_batch_executor as abe  # noqa: E402
 import asset_transaction as tx  # noqa: E402
 from asset_placer import (  # noqa: E402
     asset_records,
@@ -685,6 +686,19 @@ def cmd_assets(args: argparse.Namespace, client_factory: Any = None) -> int:
                         client, previous, journal_path)
         entries = load((workdir / args.exec_file).resolve()).get("placements", [])
         with _asset_client(client_factory) as client:
+            if (getattr(args, "asset_batch", True)
+                    and not args.dry_run and len(entries) > 1):
+                records = []
+                states = []
+                for entry in entries:
+                    states.append(tx.add_asset(journal, entry))
+                    records.append({"asset": entry.get("asset"),
+                                    "responses": [], "status": "running"})
+                abe.execute(client, entries, records, states, journal, journal_path,
+                            errors, skipped)
+                results.extend(records)
+                # The sequential loop below is the dry-run and single-entry path.
+                entries = []
             for entry in entries:
                 state = tx.add_asset(journal, entry)
                 record = {"asset": entry.get("asset"), "responses": [], "status": "running"}
@@ -916,10 +930,24 @@ def replacement_layers(workdir: Path) -> Dict[str, int]:
         if placeholder is None:
             continue
         for step in entry.get("responses") or []:
-            response = step.get("response") or {}
-            new_id = response.get("id")
-            if isinstance(new_id, int) and new_id != placeholder:
-                mapping[str(placeholder)] = new_id
+            response = step.get("response")
+            if isinstance(response, list):
+                # Batched execution records one response list for the whole
+                # sequence; only imports and placements replace a placeholder.
+                candidates = [item.get("result") if isinstance(item, dict) else None
+                              for item in response
+                              if isinstance(item, dict)
+                              and item.get("command") in ("file.import", "image.place")]
+            elif step.get("command") in ("file.import", "image.place", None):
+                candidates = [response]
+            else:
+                continue
+            for candidate in candidates:
+                new_id = candidate.get("id") if isinstance(candidate, dict) else None
+                if isinstance(new_id, int) and new_id != placeholder:
+                    mapping[str(placeholder)] = new_id
+                    break
+            if str(placeholder) in mapping:
                 break
     return mapping
 

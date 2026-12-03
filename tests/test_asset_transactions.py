@@ -118,7 +118,8 @@ class TestAssetTransactions(unittest.TestCase):
     def opts(self, dry_run=False) -> SimpleNamespace:
         return SimpleNamespace(workdir=str(self.workdir), exec_file="exec.json",
                                result="asset-execution-result.json",
-                               journal="asset-execution-journal.json", dry_run=dry_run)
+                               journal="asset-execution-journal.json", dry_run=dry_run,
+                               asset_batch=False)
 
     def run_assets(self, entries, client, dry_run=False):
         dump(self.workdir / "exec.json", {"placements": entries})

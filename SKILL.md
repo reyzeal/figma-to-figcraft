@@ -31,6 +31,7 @@ Do not write one-off Python or shell snippets for artifact inspection, id mappin
 11. Report measured render comparisons, not adjectives.
 12. Figma auto layout is emitted only for an explicit allowlist passed with `--layout-filter`. Enabling it globally reflows measured layers. Keep static coordinates for every other node.
 13. Placement is decided once, from the root down, and written into the plan and the spec. A node inside an auto-layout parent is positioned by that parent and carries no x/y of its own. Every other node carries the offset from its own parent box, because the Figma parent and the FigCraft parent are the same node. Never work the choice out per node: a `flex` class on a node whose parent was built static describes a parent that does not exist.
+14. Execute multiple asset placements in one FigCraft `batch` call, not one round trip per asset. Use `$ref` aliases for created ids, verify imported targets in a second batch, delete placeholders in a third, and keep per-asset rollback with `onError: "continue"`.
 
 ## Workflow
 
@@ -193,7 +194,7 @@ python3 <skill>/scripts/figcraft.py assets --workdir /absolute/workdir --dry-run
 python3 <skill>/scripts/figcraft.py assets --workdir /absolute/workdir
 ```
 
-`plan` writes `asset-placement-ready.json` and `asset-execution-plan.json`; review those, then `assets` executes only those precomputed steps via the bundled MCP client. `assets` never calls `open_file`, so the current page stays selected.
+`plan` writes `asset-placement-ready.json` and `asset-execution-plan.json`; review those, then `assets` executes only those precomputed steps via the bundled MCP client. `assets` never calls `open_file`, so the current page stays selected. With more than one placement, the non-dry run calls `batch` with `onError: "continue"`: `asset_batch.py` maps `$imported`/`$importedChild`/`$placed` to `$ref` aliases, `asset_batch_executor.py` journals the result, verifies replacements, and deletes placeholders only for verified assets. Failed assets still roll back independently. Dry runs and a single placement use the sequential `_execute_asset` path.
 
 ### 4. Verify
 
@@ -303,6 +304,7 @@ A measured parent that says only where it sits still owns a content box, so its 
 | `tests/test_pipeline_async.py` | Regression tests for early pending asset maps, staged map merge, source readiness and stale-source cleanup. |
 | `tests/test_helpers.py` | Regression tests for all helpers. Run with the main test file before delivery. |
 | `tests/test_asset_transactions.py` | Regression tests for rollback, verification gate, partial status, recovery and dry-run isolation. |
+| `tests/test_asset_batch.py` | Regression tests for batch refs, per-asset response extraction, verification/delete batches, placeholder-delete rollback and replacement id mapping. |
 | `tests/test_acquisition.py` | Regression tests for MCP SSE retry, bounded asset downloads and deterministic page search. |
 | `tests/test_geometry.py` | Regression tests for the geometry IR, asset-host ownership, intrinsic vs frame ratio, role policy, uniform-scale vs distortion, and the `geometry` wiring command. |
 | `tests/test_layout.py` | Regression tests for the position pass: shared page translation, sidebar width against the artboard, parent-space detection, sub-pixel text, text flow (rewrap vs same content), unmeasured nodes and a missing root. |
@@ -315,6 +317,7 @@ python3 <skill>/tests/test_dfs_scan.py
 python3 <skill>/tests/test_helpers.py
 python3 <skill>/tests/test_acquisition.py
 python3 <skill>/tests/test_asset_transactions.py
+python3 <skill>/tests/test_asset_batch.py
 ```
 
 ## Work directory files

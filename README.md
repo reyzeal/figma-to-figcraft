@@ -16,7 +16,7 @@ This is the successor to the archived `figma-to-figcraft-port` skill. It is stan
 - Every coordinate repair and asset command is written to JSON **before** FigCraft is mutated. LLM work is review, not arithmetic.
 - A full DFS node audit is the source of truth. Unsupported nodes stay in `containers` and `gaps` instead of becoming approximate frames.
 - The builder emits exact direct types: `frame`, `section`, `slice`, `rectangle`, `ellipse`, `polygon`, `star`, `line`, `text`, `component` and `vector`.
-- Asset placement is executed from `asset-execution-plan.json`. SVG imports use `file.import` + `node.reparent`, with parent-relative x/y corrected in advance.
+- Asset placement is executed from `asset-execution-plan.json`. SVG imports use `file.import` + `node.reparent`, with parent-relative x/y corrected in advance. Multi-asset runs place all assets in one `batch` call, then verify and delete placeholders in separate batches.
 - Verification reports measured `changedPercent`, difference counts, pixel probes and text-literal checks. Adjectives are not evidence.
 - Acquisition creates one Figma session and runs fetch plus page lookup concurrently, with a short-lived page-report cache.
 
@@ -47,7 +47,7 @@ The command writes these artifacts before touching FigCraft: `build-spec-origina
 
 A failed asset that no emitted node references is a warning. A failed asset that **is** referenced is fatal. If `status: fail` appears, repair the helper or its test and rerun the single command. Do not hand-edit the generated JSON or patch the document manually.
 
-`assets` executes each placement as a small transaction. It journals every command and created node id, checkpoints after each asset, and rolls back a failed asset (including deleting an orphaned import root) before continuing. The placeholder is deleted only after the imported root and child are verified. `asset-execution-result.json` reports `pass` (exit 0), `partial` (exit 2, some assets committed) or `fail` (exit 1, none committed or a session error). An interrupted asset recorded as `running` in the journal is compensated on the next non-dry run.
+`assets` executes each placement as a small transaction. It journals every command and created node id, checkpoints after each asset, and rolls back a failed asset (including deleting an orphaned import root) before continuing. More than one asset is placed through one `batch` call with `onError: continue`; imported targets are verified in a second batch, and placeholders are deleted in a third. `$imported`, `$importedChild` and `$placed` become batch `$ref` aliases. Dry runs and single-asset plans keep the sequential path. The placeholder is deleted only after the imported root and child are verified. `asset-execution-result.json` reports `pass` (exit 0), `partial` (exit 2, some assets committed) or `fail` (exit 1, none committed or a session error). An interrupted asset recorded as `running` in the journal is compensated on the next non-dry run.
 
 ## Pipeline
 
@@ -85,11 +85,12 @@ A failed asset that no emitted node references is a warning. A failed asset that
 3. Keep Figma read-only.
 4. Scan every node under the target frame, including hidden nodes, instance sublayers and synthetic wrappers.
 5. Download assets in a staging map while scan/plan runs; merge only after the plan has annotated node refs.
-5. Never invent geometry. Metadata wins; context classes are fallbacks with source evidence.
-6. Only directly mappable primitives are emitted. Unsupported types stay in the audit, not in the layer tree.
-7. Only asset leaves are `merged-into-parent`; a sized wrapper remains its own layer.
-8. Auto layout is emitted only for an explicit allowlist. Static measured coordinates stay authoritative everywhere else.
-9. Report measured render comparisons, not adjectives.
+6. Never invent geometry. Metadata wins; context classes are fallbacks with source evidence.
+7. Only directly mappable primitives are emitted. Unsupported types stay in the audit, not in the layer tree.
+8. Only asset leaves are `merged-into-parent`; a sized wrapper remains its own layer.
+9. Auto layout is emitted only for an explicit allowlist. Static measured coordinates stay authoritative everywhere else.
+10. Place multiple assets in one `batch`, never one MCP round trip per asset. Verify before deleting placeholders, and keep per-asset rollback.
+11. Report measured render comparisons, not adjectives.
 
 The full contract is in [`SKILL.md`](SKILL.md).
 
@@ -155,6 +156,8 @@ figma-to-figcraft/
 │   ├── plan_to_dict.py         # plan list -> dfsRef-keyed dict
 │   ├── asset_coordinate_fixes.py
 │   ├── asset_placer.py
+│   ├── asset_batch.py            # pure batch plan, ref mapping and result parsing
+│   ├── asset_batch_executor.py   # batched placement, verification and rollback
 │   ├── pixel_probe.py
 │   ├── text_literal_check.py
 │   ├── workdir_report.py

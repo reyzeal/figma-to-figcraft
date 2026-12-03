@@ -80,7 +80,8 @@ class TestSourceSvgPreflight(unittest.TestCase):
 
     def test_rounded_wrapper_still_clips_without_bleed(self) -> None:
         metrics = asset_placer.svg_metrics(self.write("drawn.svg", DRAWN))
-        self.assertIsNone(metrics["inkBoundsEstimate"])
+        self.assertEqual(metrics["inkBoundsEstimate"],
+                         {"x": 9.0, "y": 2.0, "width": 0.0, "height": 9.0})
         self.assertTrue(asset_placer.wrapper_clip(self.dir / "drawn.svg", 9999, {"width": 18}))
         self.assertFalse(asset_placer.wrapper_clip(self.dir / "drawn.svg", None, {"width": 18}))
 

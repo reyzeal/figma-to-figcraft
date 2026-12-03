@@ -92,6 +92,60 @@ def svg_ink(path):
     return None
 
 
+PATH_COMMAND = re.compile(r"([MmLlHhVvCcSsQqTtAaZz])([^MmLlHhVvCcSsQqTtAaZz]*)")
+PATH_NUMBER = re.compile(r"-?\d*\.?\d+(?:[eE][-+]?\d+)?")
+# How many numbers each command eats per repetition, and which pairs are
+# endpoints rather than control points. Reading the raw number stream as
+# alternating x/y is what made a bell report a 12.8-wide ink box for an 18px
+# glyph: the control points of one `C` curve were paired against the endpoint
+# of the previous one.
+PATH_ARITY = {"M": 2, "L": 2, "T": 2, "C": 6, "S": 4, "Q": 4, "H": 1, "V": 1, "A": 7, "Z": 0}
+PATH_ENDPOINT = {"M": (0, 1), "L": (0, 1), "T": (0, 1), "C": (4, 5), "S": (2, 3),
+                "Q": (2, 3), "A": (5, 6)}
+
+
+def path_points(data):
+    """Every point a path draws through, in its own coordinates.
+
+    Control points count: a curve never leaves the convex hull of its
+    controls, so including them bounds the ink without curve maths. Horizontal
+    and vertical runs take only one axis from their argument and keep the other
+    from the current point, which is why they cannot be read as x/y pairs.
+    """
+    points: list[tuple[float, float]] = []
+    x = y = 0.0
+    start = (0.0, 0.0)
+    for match in PATH_COMMAND.finditer(data):
+        command = match.group(1)
+        upper = command.upper()
+        relative = command != upper
+        numbers = [float(value) for value in PATH_NUMBER.findall(match.group(2))]
+        arity = PATH_ARITY.get(upper, 0)
+        if not arity:
+            if upper == "Z":
+                x, y = start
+            continue
+        for start_index in range(0, len(numbers) - arity + 1, arity):
+            chunk = numbers[start_index:start_index + arity]
+            if upper == "H":
+                x = x + chunk[0] if relative else chunk[0]
+            elif upper == "V":
+                y = y + chunk[0] if relative else chunk[0]
+            else:
+                for pair in range(0, arity - 1, 2):
+                    px, py = chunk[pair], chunk[pair + 1]
+                    if relative:
+                        px, py = x + px, y + py
+                    points.append((px, py))
+                ex, ey = PATH_ENDPOINT[upper]
+                x = x + chunk[ex] if relative else chunk[ex]
+                y = y + chunk[ey] if relative else chunk[ey]
+            points.append((x, y))
+            if upper == "M" and start_index == 0:
+                start = (x, y)
+    return points
+
+
 def svg_metrics(path):
     """Return SVG viewport and an estimated ink bounds from path coordinates."""
     try:
@@ -105,10 +159,15 @@ def svg_metrics(path):
     width = re.search(r'\bwidth="([^"]+)"', attrs)
     height = re.search(r'\bheight="([^"]+)"', attrs)
     viewbox = re.search(r'\bviewBox="([^"]+)"', attrs)
-    numbers = [float(value) for value in re.findall(r"-?\d+(?:\.\d+)?", " ".join(re.findall(r'\bd="([^"]+)"', text)))]
+    numbers = []
+    points: list[tuple[float, float]] = []
+    for data in re.findall(r'\bd="([^"]+)"', text):
+        numbers.extend(float(value) for value in PATH_NUMBER.findall(data))
+        points.extend(path_points(data))
     bounds = None
-    if len(numbers) >= 4:
-        xs, ys = numbers[0::2], numbers[1::2]
+    if points:
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
         bounds = {"x": min(xs), "y": min(ys),
                   "width": max(xs) - min(xs), "height": max(ys) - min(ys)}
     return {
@@ -440,21 +499,41 @@ def ink_box(path, relative):
     its sub-paths land in the wrong quadrants, which reads as a broken icon
     rather than a misplaced one. Keep the imported box whenever it is smaller
     than the wrapper; only fall back to the wrapper for art that fills it.
+
+    The bounds are in viewBox units, and Figma exports plenty of 24-unit icons
+    into 16-pixel nodes. Handing those coordinates over unscaled puts an
+    18-unit glyph inside a 16-unit frame, which overflows and reads as a
+    stretched icon. The scale is the one the viewBox already implies.
     """
-    metrics = (svg_metrics(path) or {}).get("inkBoundsEstimate") or {}
-    ink_width, ink_height = metrics.get("width"), metrics.get("height")
+    metrics = svg_metrics(path) or {}
+    bounds = metrics.get("inkBoundsEstimate") or {}
+    ink_width, ink_height = bounds.get("width"), bounds.get("height")
     width, height = relative.get("width"), relative.get("height")
     if not isinstance(ink_width, (int, float)) or not isinstance(ink_height, (int, float)):
         return {"x": 0.0, "y": 0.0, "width": width, "height": height}
     if not ink_width or not ink_height:
         return {"x": 0.0, "y": 0.0, "width": width, "height": height}
+    scale_x, scale_y = viewbox_scale(metrics, width, height)
+    ink_x = (bounds.get("x") or 0.0) * scale_x
+    ink_y = (bounds.get("y") or 0.0) * scale_y
+    ink_width *= scale_x
+    ink_height *= scale_y
     if isinstance(width, (int, float)) and width and ink_width > width + 0.5:
         return {"x": 0.0, "y": 0.0, "width": width, "height": height}
     if isinstance(height, (int, float)) and height and ink_height > height + 0.5:
         return {"x": 0.0, "y": 0.0, "width": width, "height": height}
-    return {"x": metrics.get("x", 0.0) or 0.0,
-            "y": metrics.get("y", 0.0) or 0.0,
-            "width": ink_width, "height": ink_height}
+    return {"x": ink_x, "y": ink_y, "width": ink_width, "height": ink_height}
+
+
+def viewbox_scale(metrics, width, height):
+    """The factor that turns viewBox units into the node's own pixels."""
+    viewbox = re.findall(r"-?\d+(?:\.\d+)?", (metrics or {}).get("viewBox") or "")
+    if len(viewbox) != 4:
+        return 1.0, 1.0
+    vw, vh = float(viewbox[2]), float(viewbox[3])
+    scale_x = (width / vw) if vw and isinstance(width, (int, float)) and width else 1.0
+    scale_y = (height / vh) if vh and isinstance(height, (int, float)) and height else 1.0
+    return scale_x, scale_y
 
 
 def wrapper_clip(path, radius, geometry):

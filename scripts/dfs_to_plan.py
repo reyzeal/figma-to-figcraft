@@ -44,6 +44,39 @@ def numeric(value: Any) -> float | int | None:
         return None
 
 
+def _corner_agrees(node: dict[str, Any],
+                   by_id: Optional[dict[str, dict[str, Any]]]) -> bool:
+    """Whether a node's device corner sits where its parent's corner plus
+    its own offset puts it.
+
+    A node the metadata walk never reached still gets an `absX`/`absY`, but it
+    is read off the page rather than measured in the root frame. Comparing it
+    with the parent is the only test that tells the two apart: a correct corner
+    adds up, a page-relative one does not, and the offset chain is right in
+    exactly the second case.
+    """
+    position = node.get("position") or {}
+    abs_x = numeric(first(position, "absX"))
+    abs_y = numeric(first(position, "absY"))
+    if abs_x is None or abs_y is None:
+        return False
+    if "metadata-node-missing" not in (node.get("gaps") or []):
+        return True
+    if by_id is None:
+        return True
+    parent = by_id.get(node.get("parentId"))
+    if parent is None:
+        return True
+    # The parent is untrusted for the same reason this node is, so the corner
+    # is checked against the offset chain from the nearest measured ancestor.
+    # Comparing with the parent's own corner only spreads one page-relative
+    # error: a sidebar body read at page 40 and its menu read at page 48 agree
+    # with each other while both sit eight pixels low.
+    offset_x, offset_y = accumulated_offset(node, by_id)
+    return (abs(abs_x - offset_x) <= 0.5
+            and abs(abs_y - offset_y) <= 0.5)
+
+
 def accumulated_offset(node: dict[str, Any],
                        by_id: dict[str, dict[str, Any]]) -> tuple[float, float]:
     """How far a node sits from a measured ancestor, offsets of the chain summed.
@@ -64,6 +97,14 @@ def accumulated_offset(node: dict[str, Any],
     while cursor is not None and cursor["id"] not in seen:
         seen.add(cursor["id"])
         position = cursor.get("position") or {}
+        # The first ancestor with a measurement of its own is the base the
+        # offsets hang from, and its box is already absolute: adding its own
+        # offset on top counts that leg twice, which put an `inset-0` icon one
+        # parent-offset right and down of the chip that owns it.
+        if "metadata-node-missing" not in (cursor.get("gaps") or []):
+            base_x = numeric(first(position, "absX"))
+            base_y = numeric(first(position, "absY"))
+            return total_x + (base_x or 0.0), total_y + (base_y or 0.0)
         for key, axis in (("offsetX", "x"), ("offsetY", "y")):
             value = numeric(first(position, key))
             if value is None:
@@ -72,12 +113,6 @@ def accumulated_offset(node: dict[str, Any],
                 total_x += value or 0.0
             else:
                 total_y += value or 0.0
-        # Stop at the first ancestor that has a measurement of its own: its
-        # box is already absolute, so adding its offset on top of it counts
-        # that leg twice. Checking the current node before stepping keeps a
-        # measured node's own offset, which is the step this sum exists for.
-        if "metadata-node-missing" not in (cursor.get("gaps") or []):
-            return total_x, total_y
         cursor = by_id.get(cursor.get("parentId"))
     return total_x, total_y
 
@@ -91,7 +126,8 @@ def geometry_of(node: dict[str, Any],
     so the build's subtraction of a parent box is a real conversion of one
     space into the other. Mixing spaces is what made a sidebar header land at
     x=-3671: the header's `relY` was its parent's absolute origin. `absX`/
-    `absY` is the scan's measured answer and is preferred whenever it exists.
+    `absY` is the scan's measured answer and is preferred whenever it agrees
+    with the tree.
     """
     pos = node.get("position", {})
     x_value, y_value = first(pos, "relX", "x"), first(pos, "relY", "y")
@@ -101,10 +137,13 @@ def geometry_of(node: dict[str, Any],
     # (a Circle at offset (8,8) under a header at offset (0,923.5)) adds up legs
     # its absolute box already contains and leaves the frame entirely.
     abs_x, abs_y = numeric(first(pos, "absX")), numeric(first(pos, "absY"))
-    if abs_x is not None and abs_y is not None:
+    if abs_x is not None and abs_y is not None and _corner_agrees(node, by_id):
         x_value, y_value = abs_x, abs_y
     elif by_id is not None and "metadata-node-missing" in (node.get("gaps") or []):
-        # Only without an absolute box is the offset chain the best guess left.
+        # The corner was never measured for this node, and its `absX`/`absY`
+        # came off the page: a sidebar menu whose own offset is 8 came back as
+        # 48, and every icon under it rendered eight pixels low. The offset
+        # chain is the only answer that adds up to the parent's own corner.
         offset_x, offset_y = accumulated_offset(node, by_id)
         x_value, y_value = offset_x, offset_y
     raw = {
@@ -510,6 +549,7 @@ def payload_for(node: dict[str, Any]) -> dict[str, Any]:
             "opacity": first_value(appearance, "opacity"),
             "radius": first_value(appearance, "radius"),
             "borderWidth": first_value(appearance, "borderWidth"),
+            "borderSide": first_value(appearance, "borderSide"),
             "fontFamily": first_value(appearance, "fontFamily"),
             "fontStyle": first_value(appearance, "fontStyle"),
             "fontWeight": first_value(appearance, "fontWeight"),
@@ -681,6 +721,20 @@ def build_properties(node: dict[str, Any], parent: dict[str, Any] | None = None)
     if strokes:
         properties["strokes"] = strokes
         properties["strokeWeight"] = appearance.get("borderWidth") or 1
+        # Tailwind's `border-b` paints one edge. Without the side the stroke
+        # runs all four, and a header's bottom rule turned into a full box:
+        # a hairline above the title and a vertical line down the card.
+        side = appearance.get("borderSide")
+        if side in {"t", "r", "b", "l", "x", "y"}:
+            # A `border-b` header paints one edge only. FigCraft derives the
+            # painted sides from the four weights, so all four are named: an
+            # unset side keeps the full weight, and the header became a box
+            # with a hairline above the title and a rule down the card.
+            weight = properties["strokeWeight"]
+            wanted = {"x": "lr", "y": "tb"}.get(side, side)
+            for edge, key in (("t", "strokeTopWeight"), ("r", "strokeRightWeight"),
+                              ("b", "strokeBottomWeight"), ("l", "strokeLeftWeight")):
+                properties[key] = weight if edge in wanted else 0
     if appearance.get("radius") is not None:
         properties["cornerRadius"] = radius_value(appearance["radius"])
     if appearance.get("opacity") is not None:

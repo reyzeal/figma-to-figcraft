@@ -26,6 +26,11 @@ xmlns="http://www.w3.org/2000/svg"><path d="M0 0h18v18H0z" fill="#0A0A0A"/>\
 </svg>"""
 
 
+TWENTY_FOUR = """<svg width="24" height="24" viewBox="0 0 24 24" fill="none" \
+xmlns="http://www.w3.org/2000/svg"><path d="M4 4C8 4 12 8 12 12C12 16 8 20 4 20" \
+stroke="#0A0A0A"/></svg>"""
+
+
 def write_svg(text):
     handle = tempfile.NamedTemporaryFile("w", suffix=".svg", delete=False)
     handle.write(text)
@@ -44,6 +49,15 @@ class InkBox(unittest.TestCase):
         path = write_svg(FULL_BLEED)
         box = asset_placer.ink_box(path, {"width": 18.0, "height": 18.0})
         self.assertEqual((box["width"], box["height"]), (18.0, 18.0))
+
+    def test_a_24_unit_icon_is_scaled_into_a_16_pixel_node(self):
+        # Figma exports 24-unit icon sets into 16px nodes; handing the raw
+        # viewBox coordinates over puts an 18-unit glyph in a 16-unit frame.
+        path = write_svg(TWENTY_FOUR)
+        box = asset_placer.ink_box(path, {"width": 16.0, "height": 16.0})
+        self.assertAlmostEqual(box["x"], 4.0 * 16 / 24)
+        self.assertAlmostEqual(box["width"], 8.0 * 16 / 24)
+        self.assertAlmostEqual(box["height"], 16.0 * 16 / 24)
 
     def test_an_unreadable_svg_falls_back_to_the_frame(self):
         path = write_svg("not an svg")

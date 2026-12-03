@@ -1021,6 +1021,16 @@ def parse_classes(tokens: list[str], groups: dict[str, Any]) -> None:
                 value = unwrap(plain[8:])
             set_value(appearance, "radius", {key: value}, "context", raw)
             continue
+        side_border = re.match(r"^border-([trblxy])-(.+)$", plain)
+        if side_border:
+            set_value(appearance, "borderSide", side_border.group(1), "context", raw)
+            width = re.fullmatch(r"(?:\[(?:(?:length:)?([\d.]+)px|[\d.]+)\]|([\d.]+))",
+                                 side_border.group(2))
+            if width:
+                set_value(appearance, "borderWidth",
+                          first_number(next(g for g in width.groups() if g)),
+                          "context", raw)
+                continue
         border = re.match(r"^border-(?:(\d+|\[(?:\d+(?:\.\d+)?px)\]))$", plain)
         if border or plain == "border":
             set_value(appearance, "borderWidth", first_number(unwrap(border.group(1))) if border else 1, "context", raw)
@@ -1311,10 +1321,22 @@ def intrinsic_extent(node: dict[str, Any],
         return group_number(node.get("position", {}), "size")
     layout = node.get("layout") or {}
     padding = layout.get("padding", {})
+    # `p-*` sets both sides. `padding_axis` returns one side, which is what the
+    # content-box origin needs, so the box's own extent doubles it here: a
+    # `p-[8px]` header around a 32px avatar is 48 tall, and leaving it at 40
+    # put every band below the header eight pixels high.
+    shorthand = group_number(padding, "all") if group_number(padding, "all") is not None else 0.0
+    has_sides = (group_number(padding, "sunny") is not None
+                 or group_number(padding, "top") is not None
+                 or group_number(padding, "bottom") is not None
+                 or group_number(padding, "left") is not None
+                 or group_number(padding, "right") is not None)
     if axis == "height":
         pad = padding_axis(padding, "y", "top", "bottom")
     else:
         pad = padding_axis(padding, "x", "left", "right")
+    if not has_sides:
+        pad = 2 * pad
     gap = group_number(layout, "gap") or 0.0
     direction = str(group_number(layout, "direction") or "row").lower()
     stacked = direction in ("column", "col") if axis == "height" else direction in ("row", "")
@@ -1518,8 +1540,14 @@ def infer_context_geometry(nodes: list[dict[str, Any]]) -> None:
             explicit_left = group_number(child["position"], "left")
             explicit_top = group_number(child["position"], "top")
             if explicit_left is not None or explicit_top is not None:
-                x = origin_x + (explicit_left or 0.0)
-                y = origin_y + (explicit_top or 0.0)
+                # `inset-0` (and `left-*`/`top-*`) are measured from the
+                # parent's padding box, not from its own corner. `origin_x`
+                # already sits in the grandparent's space, so taking it as the
+                # local offset put an `absolute inset-0 size-full` icon one
+                # parent-was-here further out: a bell in a 36px chip landed
+                # nine pixels right and nine down of the chip it belongs to.
+                x = base_x + pad_x + (explicit_left or 0.0)
+                y = base_y + pad_y + (explicit_top or 0.0)
             elif vertical:
                 x = origin_x + (content_width - width) / 2 if align == "center" else origin_x
                 y = cursor

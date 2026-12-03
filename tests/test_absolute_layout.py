@@ -27,13 +27,20 @@ import dfs_to_plan  # noqa: E402
 import figcraft_wiring  # noqa: E402
 
 
-def scan_node(ref, parent, depth, rel, size, *, flex=False, gaps=None, abs_pos=None):
-    """One scan entry: `rel` is parent-local, `abs_pos` the device corner."""
+def scan_node(ref, parent, depth, rel, size, *, flex=False, gaps=None, abs_pos=None,
+              offset=None):
+    """One scan entry: `rel` is parent-local, `abs_pos` the device corner.
+
+    `offset` is the parent-local offset a context-only node is measured with;
+    without it the node has none, which is the ordinary case.
+    """
     position = {
         "relX": {"value": rel[0]}, "relY": {"value": rel[1]},
         "width": {"value": size[0]}, "height": {"value": size[1]},
         "absX": {"value": (abs_pos or rel)[0]}, "absY": {"value": (abs_pos or rel)[1]},
     }
+    if offset is not None:
+        position["offsetX"], position["offsetY"] = {"value": offset[0]}, {"value": offset[1]}
     node = {"id": ref, "parentId": parent, "depth": depth, "primitive": "frame",
             "name": ref, "figmaType": "FRAME", "position": position,
             "text": {}, "assets": [], "gaps": list(gaps or []), "childIds": []}
@@ -57,7 +64,7 @@ SCAN = {
         scan_node("1:1", None, 0, (0, 0), (1280, 900), flex=True, abs_pos=(1000, 500)),
         scan_node("1:2", "1:1", 1, (0, 0), (48, 900), flex=True, abs_pos=(1000, 500)),
         scan_node("1:3", "1:2", 2, (8, 16), (32, 32), gaps=["metadata-node-missing"],
-                  abs_pos=(1008, 516)),
+                  abs_pos=(1008, 516), offset=(8, 16)),
     ],
 }
 

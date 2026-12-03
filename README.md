@@ -51,34 +51,18 @@ A failed asset that no emitted node references is a warning. A failed asset that
 
 ## Pipeline
 
-```text
-       FIGMA (read-only)
-             |
-             v
-  acquire: session + metadata + context + screenshot
-             |
-             +--> download_assets (starts once design context is stable)
-             |          |
-             v          |
-  dfs_scan: every node, preorder DFS, explicit gaps
-             |          |
-             v          |
-  dfs_to_plan: direct primitives + build spec
-             |          |
-             v          v
-  merge staged download results into the annotated asset map
-             |
-             v
-  wiring: offset JSON + initial build spec
-             |
-             v
-  build_direct -> text run styles -> final build spec + placement JSON
-             |
-             v
-  asset execution -> export
-             |
-             v
-  compare_design + pixel/text + geometry gates -> port-run.json
+```mermaid
+flowchart TD
+    figma["FIGMA (read-only)"] --> acquire["acquire: session + metadata + context + screenshot"]
+    acquire --> scan["dfs_scan: every node, preorder DFS, explicit gaps"]
+    acquire --> assets["download_assets<br/>(starts once design context is stable)"]
+    scan --> plan["dfs_to_plan: direct primitives + build spec"]
+    plan --> merge["merge staged download results into the annotated asset map"]
+    assets --> merge
+    merge --> wiring["wiring: offset JSON + initial build spec"]
+    wiring --> build["build_direct -> text run styles -> final build spec + placement JSON"]
+    build --> execute["asset execution -> export"]
+    execute --> gates["compare_design + pixel/text + geometry gates -> port-run.json"]
 ```
 
 ## Non-negotiables

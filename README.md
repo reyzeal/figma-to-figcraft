@@ -13,7 +13,7 @@ This is the successor to the archived `figma-to-figcraft-port` skill. It is stan
 ## What changed from the old skill
 
 - One default command, `figcraft.py run`, replaces the manual acquire → scan → plan → build → place chain.
-- Every coordinate repair and asset command is written to JSON **before** FigCraft is mutated. LLM work is review, not arithmetic.
+- Coordinate repairs are written to JSON before the build. After the build supplies the ref-to-id map, the final child coordinates and asset command JSON are written before asset placement. LLM work is review, not arithmetic.
 - A full DFS node audit is the source of truth. Unsupported nodes stay in `containers` and `gaps` instead of becoming approximate frames.
 - The builder emits exact direct types: `frame`, `section`, `slice`, `rectangle`, `ellipse`, `polygon`, `star`, `line`, `text`, `component` and `vector`.
 - Asset placement is executed from `asset-execution-plan.json`. SVG imports use `file.import` + `node.reparent`, with parent-relative x/y corrected in advance. Multi-asset runs place all assets in one `batch` call, then verify and delete placeholders in separate batches.
@@ -36,14 +36,15 @@ Useful flags:
 | Flag | Meaning |
 | --- | --- |
 | `--figcraft-page-id` | Target page id. Defaults to the current page from `inspect_document`. |
-| `--offset-x`, `--offset-y` | Move the new frame away from existing frames. |
+| `--offset-x`, `--offset-y` | Page position of the ported frame. A rerun rebuilds the previous frame at this position. |
+| `--fresh-frame` | Build a new frame instead of rebuilding the previous run's frame. |
 | `--layout-refs` | Comma-separated Figma ref prefixes allowed to keep auto layout. Default: empty. |
 | `--page-id` | Skip the Figma page search when the owning page is already known. |
 | `--session-id` | Reuse a live Figma session; acquisition retries with a fresh session once if it fails. |
 | `--lookup-workers` | Parallel page lookups. Default: 8. Too many can hit the Figma seat's MCP limit. |
 | `--refresh-page-cache` | Ignore the cached page report. |
 
-The command writes these artifacts before touching FigCraft: `build-spec-original.json`, `layout-offset.json`, `build-spec.json`, `figcraft-plan.json`, `asset-placement-ready.json` and `asset-execution-plan.json`. It then builds, dry-runs asset execution, applies it, exports the new frame and compares it with the Figma reference. `port-run.json` is the final evidence.
+Before touching FigCraft, the command writes `build-spec-original.json`, `layout-offset.json`, an initial `build-spec.json` and `figcraft-plan.json`. It then builds or rebuilds the frame, applies inline text-run styles, rewrites `build-spec.json` with the child coordinates actually used, and writes `asset-placement-ready.json` / `asset-execution-plan.json` before placing assets. It dry-runs and applies execution, exports, compares with the Figma reference, and fails unless the shape/position geometry gate passes. `port-run.json` records steps, warnings, timing, reused root id, geometry verdict and comparison numbers.
 
 A failed asset that no emitted node references is a warning. A failed asset that **is** referenced is fatal. If `status: fail` appears, repair the helper or its test and rerun the single command. Do not hand-edit the generated JSON or patch the document manually.
 
@@ -69,13 +70,16 @@ A failed asset that no emitted node references is a warning. A failed asset that
   merge staged download results into the annotated asset map
              |
              v
-  wiring: offset JSON + placement JSON  <-- all arithmetic here
+  wiring: offset JSON + initial build spec
              |
              v
-  build_direct -> asset execution -> export
+  build_direct -> text run styles -> final build spec + placement JSON
              |
              v
-  compare_design + pixel/text helpers -> port-run.json
+  asset execution -> export
+             |
+             v
+  compare_design + pixel/text + geometry gates -> port-run.json
 ```
 
 ## Non-negotiables
@@ -90,7 +94,8 @@ A failed asset that no emitted node references is a warning. A failed asset that
 8. Only asset leaves are `merged-into-parent`; a sized wrapper remains its own layer.
 9. Auto layout is emitted only for an explicit allowlist. Static measured coordinates stay authoritative everywhere else.
 10. Place multiple assets in one `batch`, never one MCP round trip per asset. Verify before deleting placeholders, and keep per-asset rollback.
-11. Report measured render comparisons, not adjectives.
+11. Widen a text layer for the fallback face without widening its ancestors; an ancestor that would crop it gets `clip: false` instead. Inline spans become `text.style` ranges, not a single painted layer.
+12. Report measured render comparisons, not adjectives.
 
 The full contract is in [`SKILL.md`](SKILL.md).
 
@@ -158,7 +163,10 @@ figma-to-figcraft/
 │   ├── asset_placer.py
 │   ├── asset_batch.py            # pure batch plan, ref mapping and result parsing
 │   ├── asset_batch_executor.py   # batched placement, verification and rollback
+│   ├── asset_transaction.py      # per-asset journal, compensation and recovery
+│   ├── pipeline_async.py         # pending asset map, staged merge, source readiness
 │   ├── pixel_probe.py
+│   ├── text_layout.py           # fallback text-fit repair and inline run styling
 │   ├── text_literal_check.py
 │   ├── workdir_report.py
 │   ├── mcp_client.py
@@ -180,17 +188,19 @@ There is no `scripts/vendor/` directory. All helpers are first-class files in `s
 | `raw/design-context.txt` | generated React/Tailwind context |
 | `reference.png` | downloaded Figma reference |
 | `figma-page-lookup.json` | owning page id and name |
+| `asset-map.download.json` | staged download results merged into `asset-map.json` after plan annotation |
 | `dfs-scan.json` | complete DFS node audit |
-| `figcraft-plan.json` | direct-primitive emission plan |
-| `build-spec.json` | exact `create_node` type input |
+| `figcraft-plan.json` | direct-primitive emission plan with per-node `placement` and top-level `textFit` |
+| `build-spec.json` | exact `create_node` type input; rewritten after the build with final child coordinates |
 | `build-direct-result.json` | Figma ref to FigCraft id map |
 | `asset-placement-ready.json` | placement with page and parent-relative coordinates corrected |
 | `asset-execution-plan.json` | exact command sequence for `assets` |
 | `asset-execution-result.json` | per-asset statuses, errors and MCP responses |
 | `asset-execution-journal.json` | transaction journal: operations, created ids, compensations and checkpoints |
+| `geometry-validation.json` | shape and position verdict, including evidence source |
 | `figcraft-built.png` | exported result frame |
 | `verify-wiring.json` | measured comparison numbers |
-| `port-run.json` | final one-shot report: steps, warnings, root id and comparisons |
+| `port-run.json` | final one-shot report: steps, warnings, timing, reused root id, geometry verdict and comparisons |
 
 ## Documentation
 
@@ -206,7 +216,7 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q scripts tests
 ```
 
-The suite has 55 tests. It covers DFS parsing, primitive emission, acquisition retry and bounded parallelism, coordinate arithmetic, plan conversion, helper reports, the one-shot wiring parser, canonical root-relative execution coordinates with nested parents, transactional asset execution with compensation and recovery, tri-state conditional asset visibility with nested `&&` and ternary branches, and explicit-sized asset leaves used as the placement host.
+The suite covers DFS parsing, primitive emission, acquisition retry and bounded parallelism, coordinate arithmetic, plan conversion, helper reports, the one-shot wiring parser, canonical root-relative execution coordinates with nested parents, transactional asset execution with compensation and recovery, tri-state conditional asset visibility with nested `&&` and ternary branches, explicit-sized asset leaves used as the placement host, staged asset downloads, text width repair and inline text runs, aspect-ratio and position gates, and repair classification.
 
 ## License
 

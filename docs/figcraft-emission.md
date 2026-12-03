@@ -5,7 +5,7 @@ Emission consumes `dfs-scan.json`. It never goes back to a screenshot for geomet
 ## Command
 
 ```bash
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/dfs_to_plan.py \
+python3 <skill>/scripts/dfs_to_plan.py \
   --scan /absolute/workdir/dfs-scan.json \
   --out /absolute/workdir/figcraft-plan.json \
   --build-spec /absolute/workdir/build-spec.json
@@ -74,12 +74,12 @@ A vector with a generated path carries `path`. A vector with a downloaded asset 
 Build parent-first with `build_direct.py`. Dry-run first, then apply:
 
 ```bash
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/build_direct.py \
+python3 <skill>/scripts/build_direct.py \
   --workdir /absolute/workdir \
   --spec build-spec.json \
   --layout-filter /absolute/workdir/layout-filter.json
 
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/build_direct.py \
+python3 <skill>/scripts/build_direct.py \
   --workdir /absolute/workdir \
   --spec build-spec.json \
   --root-id <figcraftParentId> \
@@ -92,7 +92,7 @@ python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/build_direct.py
 `build-direct-result.json` holds the Figma ref to FigCraft id map. Place assets with the bundled tool and the same filter:
 
 ```bash
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/asset_placer.py \
+python3 <skill>/scripts/asset_placer.py \
   --workdir /absolute/workdir \
   --id-map /absolute/workdir/build-direct-result.json \
   --layout-filter /absolute/workdir/layout-filter.json \
@@ -105,14 +105,14 @@ SVG assets use `file.import`, then `node.reparent`; absolute coordinates are set
 `asset_placer.py` expects plan nodes keyed by `dfsRef`. Convert the list emitted by `dfs_to_plan.py` before placing assets:
 
 ```bash
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/plan_to_dict.py \
+python3 <skill>/scripts/plan_to_dict.py \
   --workdir /absolute/workdir --key dfsRef
 ```
 
 FigCraft treats the x/y of a reparented imported SVG as parent-relative, even when `asset_placer.py` set it with `absolute: true`. Generate the correction commands instead of writing an inline script:
 
 ```bash
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/asset_coordinate_fixes.py \
+python3 <skill>/scripts/asset_coordinate_fixes.py \
   --workdir /absolute/workdir
 ```
 
@@ -129,11 +129,11 @@ Render the FigCraft result and the Figma reference at the same target width from
 Use helpers for the repeated inspection work instead of inline Python:
 
 ```bash
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/workdir_report.py \
+python3 <skill>/scripts/workdir_report.py \
   --workdir /absolute/workdir --ids 12242,12388
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/text_literal_check.py \
+python3 <skill>/scripts/text_literal_check.py \
   --workdir /absolute/workdir --strict
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/pixel_probe.py \
+python3 <skill>/scripts/pixel_probe.py \
   --ref /absolute/workdir/reference.png \
   --built /absolute/workdir/figcraft-built.png \
   --target-width 1280 bbox --region 960,670,1032,710 --predicate dark
@@ -148,7 +148,7 @@ Fix the scan or emission rule that produced the mismatch. Re-run `dfs_scan.py` a
 - `missing-position`, `missing-width`, `missing-height`: report the Figma layer id and leave it unresolved.
 - `metadata-node-missing`: the layer came only from design context. It stays in the scan but contributes no geometry unless a class supplies one.
 - `merged-into-parent`: an asset leaf whose fill and geometry are hosted by the nearest explicitly sized wrapper. The wrapper emits the vector; the leaf is not created.
-- `missing-asset-file`: the URL exists but no local file was downloaded. Do not substitute a generated icon.
+- `missing-asset-file`: the URL exists but no local file was downloaded after the staged merge. Do not substitute a generated icon.
 - `hidden-node`: keep the node for audit; emit it with `visible: false`.
 - `orphan-node`: the context node could not be attached to the metadata tree. Inspect the design context before emitting it.
 - `unsupported-primitive`: the source type has no direct counterpart. Keep it in `containers` and report it; do not approximate it with a frame.

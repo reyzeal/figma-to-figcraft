@@ -53,6 +53,7 @@ from pipeline_async import (  # noqa: E402
     pending_asset_map,
     wait_for_sources,
 )
+import text_layout  # noqa: E402
 
 TEXT_CHECK = SCRIPTS / "text_literal_check.py"
 BUILD_DIRECT = SCRIPTS / "build_direct.py"
@@ -1597,6 +1598,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                                    f"{acquire_result['output'][-2000:]}")
 
         plan = load(workdir / "figcraft-plan.json")
+        report["steps"].append({"step": "text_fit",
+                                 "result": plan.get("textFit") or {}})
         if plan.get("unresolved"):
             raise ValueError(f"plan has {len(plan['unresolved'])} unresolved nodes")
         spec = load(workdir / "build-spec.json")
@@ -1669,6 +1672,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not isinstance(root_id, int):
             raise ValueError("build result has no id for the root frame")
         report["rootId"] = root_id
+
+        # Inline spans are one Figma text layer with several painted runs. The
+        # builder can only set the base fill, so apply each run to the range of
+        # the layer that now exists instead of painting the whole box one color.
+        style_commands = text_layout.style_commands(spec, created)
+        if style_commands:
+            with Client(client_name="figma-to-figcraft-run-text-runs") as style_client:
+                style_result = text_layout.apply_styles(style_client, style_commands)
+            report["steps"].append({"step": "text_run_styles",
+                                     "result": style_result})
+            if style_result.get("status") == "fail":
+                raise RuntimeError(
+                    f"text run styling failed: {style_result.get('failed')} command(s)")
 
         # Children are rebuilt inside whatever frame now exists at that id, so
         # their coordinates have to be the frame's, not the spec's. Writing them

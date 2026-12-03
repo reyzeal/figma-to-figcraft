@@ -9,13 +9,13 @@ From the Figma URL:
 - `fileKey`: the segment after `figma.com/design/`.
 - `nodeId`: the `node-id` query value, either `2973-17883` or `2973:17883`.
 
-Require an explicit absolute work directory outside `$HOME`, for example `/home/reyzeal/figcraft-dfs-2973-17883`.
+Require an explicit absolute work directory outside `$HOME`, for example `/tmp/figcraft-dfs-2973-17883`.
 
 ## Command
 
 ```bash
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/acquire.py \
-  --workdir /home/reyzeal/figcraft-dfs-2973-17883 \
+python3 <skill>/scripts/acquire.py \
+  --workdir /tmp/figcraft-dfs-2973-17883 \
   --file-key <fileKey> \
   --node-id <nodeId>
 ```
@@ -55,8 +55,8 @@ The session file is `raw/session.txt`. The node id is canonicalized from `2973-1
 ## Assets
 
 ```bash
-python3 /home/reyzeal/.pi/agent/skills/figma-to-figcraft/scripts/download_assets.py \
-  --workdir /home/reyzeal/figcraft-dfs-2973-17883 \
+python3 <skill>/scripts/download_assets.py \
+  --workdir /tmp/figcraft-dfs-2973-17883 \
   --workers 4
 ```
 
@@ -77,7 +77,7 @@ This reads every `const imgX = "https://www.figma.com/api/mcp/asset/..."` from `
 }
 ```
 
-A failed download stays in the map with `status: "failed"` and `path: null`. The scan records `missing-asset-file` on the affected node.
+In the one-shot flow, pending URLs are seeded into `asset-map.json` and `asset-map.download.json` before the download finishes. `download_assets.py --map asset-map.download.json` updates only the staging map while scan and plan annotate `nodeRef` in the main map; the staged results are then merged without losing those refs. A failed download stays in the map with `status: "failed"` and `path: null`. An unreferenced failure is a warning; a failed asset referenced by an emitted node is fatal. A URL with no local file after the staged merge is recorded as `missing-asset-file`; a still-pending record during the overlap is not that gap.
 
 ## Source shapes
 

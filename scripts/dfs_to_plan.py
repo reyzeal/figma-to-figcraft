@@ -22,8 +22,10 @@ NUMERIC_FIELDS = ("x", "y", "width", "height")
 
 try:
     from primitives import ALLOWED_PRIMITIVES, DIRECT_FIGCRAFT_TYPES
+    import text_layout
 except ImportError:  # package import
     from .primitives import ALLOWED_PRIMITIVES, DIRECT_FIGCRAFT_TYPES
+    from . import text_layout
 
 
 def first(group: dict[str, Any], *keys: str) -> Any:
@@ -934,6 +936,12 @@ def main(argv: list[str] | None = None) -> int:
         })
         emitted_refs.add(node["id"])
 
+    # FigCraft wraps at the glyph advance of the face it actually has. A box
+    # measured in Figma's face can be a pixel short once the fallback face is
+    # used, so widen before the build spec freezes the geometry.
+    width_plan = {"nodes": {item["dfsRef"]: item for item in emitted}}
+    text_repair = text_layout.repair_widths(width_plan, scan_path.parent)
+
     def nearest_emitted(parent_id: str | None) -> str | None:
         seen: set[str] = set()
         cursor = parent_id
@@ -949,6 +957,8 @@ def main(argv: list[str] | None = None) -> int:
         item["parentRef"] = nearest_emitted(item.get("parentRef"))
     for item in unresolved:
         item["parentRef"] = nearest_emitted(item.get("parentRef"))
+    text_fit_unclip = {nearest_emitted(ref) or ref
+                       for ref in text_repair.get("unclipped", [])}
 
     build_nodes: list[dict[str, Any]] = []
     children_by_parent: dict[str | None, list[dict[str, Any]]] = {}
@@ -1046,9 +1056,11 @@ def main(argv: list[str] | None = None) -> int:
             # placement: the measured advance is rounded down, and a box that
             # is 0.06px short wraps at the last word.
             item["geometry"]["width"] = float(measured_width or 0) + nowrap_slack
-        if parent_ref in no_clip or item["dfsRef"] in no_clip:
+        if (parent_ref in no_clip or item["dfsRef"] in no_clip
+                or item["dfsRef"] in text_fit_unclip):
             # A frame clips unless told otherwise, and this one hosts art that
-            # Figma paints past its own box.
+            # Figma paints past its own box. A label widened for the fallback
+            # face escapes the same way without moving its measured siblings.
             properties["clip"] = False
         if kind != "text" and not properties.get("layout"):
             # Hug and fill are answered by an auto layout. Without one the box
@@ -1080,6 +1092,9 @@ def main(argv: list[str] | None = None) -> int:
             build_node["path"] = node["vector"]["path"]
         if kind == "text":
             build_node["text"] = build_node["properties"].get("characters", "")
+            runs = ((item.get("payload") or {}).get("text") or {}).get("inlineRuns") or []
+            if len(runs) > 1:
+                build_node["textRuns"] = runs
         build_nodes.append(build_node)
 
     asset_refs_updated = annotate_asset_map(scan, emitted, args.asset_map)
@@ -1094,6 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
         "containers": containers,
         "nodes": emitted,
         "unresolved": unresolved,
+        "textFit": text_repair,
         "summary": {
             "emitted": len(emitted),
             "byPrimitive": {name: sum(1 for item in emitted if item["kind"] == name)

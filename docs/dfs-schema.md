@@ -125,7 +125,7 @@ Common gap codes:
 - `missing-position`: no x or y in metadata or context.
 - `missing-width`, `missing-height`: no size in metadata or context.
 - `missing-text-value`: classified as text but literal value is empty.
-- `missing-asset-file`: asset URL exists but no local file was downloaded.
+- `missing-asset-file`: asset URL exists but no local file was downloaded after the staged merge; a still-pending asset during the download overlap is not this gap.
 - `hidden-node`: node exists but is hidden.
 - `merged-into-parent`: an asset leaf whose fill and geometry are hosted by the nearest explicitly sized wrapper. The wrapper emits the vector; the leaf is not created.
 - `orphan-node`: context node could not be attached to a known parent.

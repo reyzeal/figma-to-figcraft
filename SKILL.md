@@ -19,7 +19,7 @@ Do not write one-off Python or shell snippets for artifact inspection, id mappin
 ## Non-negotiables
 
 1. Fetch from Figma. Never implement from a screenshot alone.
-2. Do not write into `$HOME`. Require an explicit work directory, for example `/home/reyzeal/figcraft-dfs-<node-id>`.
+2. Do not write into `$HOME`. Require an explicit absolute work directory outside it, for example `/tmp/figcraft-dfs-<node-id>` or `/var/tmp/figcraft-dfs-<node-id>`.
 3. Keep the Figma file read-only.
 4. Scan every node under the target frame in preorder DFS, including hidden nodes, instance sublayers and synthetic wrappers. Record them with gaps instead of dropping them.
 5. Never invent geometry. Metadata geometry wins. Context classes are fallbacks with source evidence. Missing geometry stays in `gaps`. `build_direct.py` converts the scan's root-relative geometry to parent-relative x/y for `node.create`; never pass root coordinates as child coordinates.
@@ -32,6 +32,7 @@ Do not write one-off Python or shell snippets for artifact inspection, id mappin
 12. Figma auto layout is emitted only for an explicit allowlist passed with `--layout-filter`. Enabling it globally reflows measured layers. Keep static coordinates for every other node.
 13. Placement is decided once, from the root down, and written into the plan and the spec. A node inside an auto-layout parent is positioned by that parent and carries no x/y of its own. Every other node carries the offset from its own parent box, because the Figma parent and the FigCraft parent are the same node. Never work the choice out per node: a `flex` class on a node whose parent was built static describes a parent that does not exist.
 14. Execute multiple asset placements in one FigCraft `batch` call, not one round trip per asset. Use `$ref` aliases for created ids, verify imported targets in a second batch, delete placeholders in a third, and keep per-asset rollback with `onError: "continue"`.
+15. A text layer that needs fallback-face width is widened on the layer itself. Never widen its ancestors to make room: that moves measured siblings. Let an ancestor that would crop the label set `clip: false`. Inline spans keep their own colors and weights as `text.style` ranges applied after build.
 
 ## Workflow
 
@@ -48,11 +49,11 @@ python3 <skill>/scripts/figcraft.py run \
   --offset-x <dx>
 ```
 
-`--figcraft-page-id` defaults to the current FigCraft page from `inspect_document`; pass it explicitly when that is not the target page. `--offset-x` / `--offset-y` place the new frame away from existing frames. `--layout-refs` is a comma-separated allowlist of Figma ref prefixes allowed to keep auto layout; the default is empty (`[]`). `--page-id` skips the Figma page search, and `--session-id` reuses a session; acquisition retries once with a fresh session if that session fails. `--lookup-workers` bounds parallel Figma page lookups (default 8); `--refresh-page-cache` ignores the cached page report.
+`--figcraft-page-id` defaults to the current FigCraft page from `inspect_document`; pass it explicitly when that is not the target page. `--offset-x` / `--offset-y` set the page position of the ported frame. A rerun rebuilds into the frame left by the previous run instead of appending another one; pass `--fresh-frame` when a genuinely new frame is wanted. `--layout-refs` is a comma-separated allowlist of Figma ref prefixes allowed to keep auto layout; the default is empty (`[]`). `--page-id` skips the Figma page search, and `--session-id` reuses a session; acquisition retries once with a fresh session if that session fails. `--lookup-workers` bounds parallel Figma page lookups (default 8); `--refresh-page-cache` ignores the cached page report.
 
 Once `raw/metadata.txt` and `raw/design-context.txt` are stable, the command seeds pending asset URLs, starts `download_assets.py` into `asset-map.download.json`, and runs `dfs_scan.py` / `dfs_to_plan.py` while the download continues. After the plan annotates `nodeRef`/`nodeRefs`/`nodeIndices`, the staged results are merged into `asset-map.json`, so placement sees both downloaded paths and plan refs. Pending assets do not trigger `missing-asset-file`; failed assets still do.
 
-The command writes every arithmetic artifact **before** mutating FigCraft: `build-spec-original.json`, `layout-offset.json`, `build-spec.json`, `figcraft-plan.json` (dict form), `asset-placement-ready.json` and `asset-execution-plan.json`. It then builds, dry-runs asset execution, applies it, exports the new frame and runs measured verification. `port-run.json` is the final evidence: every step, warnings, step timing and comparison numbers.
+Before touching FigCraft, the command writes `build-spec-original.json`, `layout-offset.json`, an initial `build-spec.json` and `figcraft-plan.json` (dict form). It then builds or rebuilds the frame, applies inline text-run styles, rewrites `build-spec.json` with the parent-relative child coordinates actually used, and only then writes `asset-placement-ready.json` and `asset-execution-plan.json`. Execution is dry-run, applied, exported, followed by measured render comparison and the shape/position geometry gate; a non-passing geometry result fails the run. `port-run.json` is the final evidence: every step, warnings, step timing, reused root id and comparison numbers.
 
 A failed asset that no emitted node references is a warning. A failed asset that **is** referenced is fatal. If the one-shot run reports `status: fail`, repair the helper or its test and rerun the single command. Do not hand-edit generated JSON, write inline placement code, or patch the document manually.
 
@@ -126,7 +127,7 @@ The decision walks the tree breadth first from the root and hands each level the
 
 Names are synced with what a layer shows. A text node keeps its Figma name unless that name only repeats the tag (`p`, `span`, `div`) or React's generated type (`Text`, `Paragraph 12`); then it takes its own text, cut at a word boundary to 60 characters. Layers with no name keep a unique, searchable one (`Text 1:4`, `Frame 1:5`). `dfs_to_plan.py` writes `name-sync.json` next to the plan with every rename and every layer that had no source name, and `summary.renamed` counts them.
 
-The plan contains only nodes whose primitive is an allowed direct type or `vector`. Unsupported types are hierarchy anchors in `containers`. Children attach to the nearest emitted ancestor. Nodes with missing coordinates land in `unresolved`. `dfs_to_plan.py` also writes `build-spec.json` with the exact FigCraft `type`, and annotates `asset-map.json` with `nodeRef`.
+The plan contains only nodes whose primitive is an allowed direct type or `vector`. Unsupported types are hierarchy anchors in `containers`. Children attach to the nearest emitted ancestor. Nodes with missing coordinates land in `unresolved`. `dfs_to_plan.py` also writes `build-spec.json` with the exact FigCraft `type`, annotates `asset-map.json` with `nodeRef`, records fallback-font text box repairs under the plan's top-level `textFit`, and copies Figma `inlineRuns` into spec nodes as `textRuns`. The one-shot command applies those runs with `text.style` after the text layers exist.
 
 Build parent-first with the direct builder. Dry-run first, then apply:
 
@@ -289,7 +290,9 @@ A measured parent that says only where it sits still owns a content box, so its 
 
 | Script | Purpose |
 | --- | --- |
-| `scripts/figcraft.py` | Command-line entry: one-shot `run` plus `prepare`, `build`, `plan`, `assets`, `verify`, `geometry` subcommands. All coordinate arithmetic is emitted as JSON before mutation; `plan` emits canonical root-relative geometry with nested-parent conversion; `geometry` scans aspect ratios and reports built distortions. |
+| `scripts/figcraft.py` | Command-line entry: one-shot `run` plus `prepare`, `build`, `plan`, `assets`, `verify`, `geometry` subcommands. `run` rebuilds the previous frame by default; `--fresh-frame` creates a new one. `plan` emits canonical root-relative geometry with nested-parent conversion; `geometry` checks aspect ratio and position. |
+| `scripts/pipeline_async.py` | Seed pending asset URLs from design context, wait for stable sources and merge the staged download results into the annotated `asset-map.json`. |
+| `scripts/text_layout.py` | Repair text boxes against the installed fallback face and turn spec `textRuns` into `text.style` range commands applied after the text layers exist. |
 | `scripts/workdir_report.py` | Artifact sizes, source info, asset failures, scan gaps, plan and spec counts, build errors, placement failures and FigCraft id to Figma ref reverse map. |
 | `scripts/plan_to_dict.py` | Convert plan nodes from list to dict keyed by `dfsRef` or `id`, with a list backup. |
 | `scripts/asset_coordinate_fixes.py` | Generate parent-relative `node.set` commands for imported SVG roots. Writes `asset-coordinate-fixes.json`; never applies changes. |
@@ -302,6 +305,7 @@ A measured parent that says only where it sits still owns a content box, so its 
 | `scripts/asset_transaction.py` | Per-asset transaction journal: checkpoints, compensation records, interrupted-asset recovery and final status. |
 | `tests/test_dfs_scan.py` | Regression tests for DFS parsing, tri-state conditional asset visibility (`active`/`inactive`/`unknown`, including nested `&&` and ternary branches), explicit-sized asset leaf hosts, and pending-vs-failed asset gaps. |
 | `tests/test_pipeline_async.py` | Regression tests for early pending asset maps, staged map merge, source readiness and stale-source cleanup. |
+| `tests/test_text_layout.py` | Regression tests for fallback text-fit widening (including clipping ancestors), Tailwind `var()` colors, inline run extraction and one-batch run styling. |
 | `tests/test_helpers.py` | Regression tests for all helpers. Run with the main test file before delivery. |
 | `tests/test_asset_transactions.py` | Regression tests for rollback, verification gate, partial status, recovery and dry-run isolation. |
 | `tests/test_asset_batch.py` | Regression tests for batch refs, per-asset response extraction, verification/delete batches, placeholder-delete rollback and replacement id mapping. |
@@ -310,14 +314,11 @@ A measured parent that says only where it sits still owns a content box, so its 
 | `tests/test_layout.py` | Regression tests for the position pass: shared page translation, sidebar width against the artboard, parent-space detection, sub-pixel text, text flow (rewrap vs same content), unmeasured nodes and a missing root. |
 | `tests/test_repair.py` | Regression tests for repair classification, the corrected size math (anchor axis and headroom), dry-run vs apply, artifact separation from `prepare`, and stale-report rejection. |
 
-Run all four test files after changing the parser, emitter, helpers, wiring or acquisition scripts (the parser suite includes tri-state conditional visibility, nested conditions, dynamic conditions that stay `unknown`, and icon host sizing):
+Run the full suite after changing the parser, emitter, helpers, wiring or acquisition scripts. It covers tri-state conditional visibility, nested conditions, dynamic conditions that stay `unknown`, icon host sizing, staged asset downloads, batches, rollback, geometry and position checks:
 
 ```bash
-python3 <skill>/tests/test_dfs_scan.py
-python3 <skill>/tests/test_helpers.py
-python3 <skill>/tests/test_acquisition.py
-python3 <skill>/tests/test_asset_transactions.py
-python3 <skill>/tests/test_asset_batch.py
+python3 -m unittest discover -s <skill>/tests -v
+python3 -m compileall -q <skill>/scripts <skill>/tests
 ```
 
 ## Work directory files
@@ -332,7 +333,8 @@ python3 <skill>/tests/test_asset_batch.py
 | `figma-page-lookup.json` | owning page id and name |
 | `pages/<page-id>.txt` | cached page metadata |
 | `assets/` | downloaded SVG/PNG assets |
-| `asset-map.json` | URL to local asset mapping |
+| `asset-map.json` | URL to local asset mapping, annotated with plan refs after the staged merge |
+| `asset-map.download.json` | staged download results merged into `asset-map.json` after plan annotation |
 | `dfs-scan.json` | complete DFS node audit |
 | `figcraft-plan.json` | direct-primitive emission plan, with per-node `placement` |
 | `name-sync.json` | renamed layers and layers that had no Figma name |
@@ -345,13 +347,17 @@ python3 <skill>/tests/test_asset_batch.py
 | `asset-execution-result.json` | per-asset statuses, errors and MCP responses |
 | `asset-execution-journal.json` | transaction journal: operations, created ids, compensations and checkpoints |
 | `asset-coordinate-fixes.json` | generated parent-relative SVG root corrections |
+| `geometry-validation.json` | shape and position verdict from `geometry`, including evidence source |
+| `distortion-report.json` | per-node aspect-ratio and scale verdicts |
+| `layout-report.json` | root-space and parent-space position comparisons |
 | `verify.json` | measured render comparisons from the manual flow |
 | `verify-wiring.json` | measured render comparisons from the one-shot run |
-| `port-run.json` | one-shot final report: steps, warnings, root id and comparison numbers |
+| `port-run.json` | one-shot final report: steps, warnings, timing, reused root id, geometry verdict and comparison numbers |
 
 ## Failure rules
 
 - A one-shot `status: fail` means the flow is flawed, not that the workdir needs manual repair. Fix the helper or its test and rerun `figcraft.py run`.
+- One-shot also fails when `geometry-validation.json` is not `pass`, even if the render comparison looks acceptable. Read its shape verdict, `distortion-report.json` and `layout-report.json` before rebuilding.
 - `figcraft.py assets` exits 0 for `pass`, 2 for `partial` (at least one asset committed, another failed) and 1 for `fail`. Read `asset-execution-result.json` for the per-asset errors; the final report is written even when a session-level exception occurs.
 - Placeholder `edit.delete` runs only after `verify_replacement` confirms the imported root and child. If verification fails, the asset is rolled back (import root deleted) and the placeholder stays.
 - An asset journaled as `running` is an interrupted transaction: the next non-dry `assets` run compensates it before executing the new plan. `rollback_incomplete` means an operation had no automatic undo; do not treat it as a clean rollback.

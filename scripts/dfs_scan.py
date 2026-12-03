@@ -648,6 +648,17 @@ def parse_jsx(source: str, component_assets: dict[str, list[str]]) -> list[dict[
 # paragraph. Figma paints one text layer there, not three, so the paragraph
 # owns the copy and the span classes only fill the gaps the paragraph left.
 SIMPLY_BOLD_WEIGHT_RE = re.compile(r"\bfont-(?:bold|semibold|extrabold|black)\b")
+TAILWIND_WEIGHTS = {
+    "thin": (100, "Thin"),
+    "extralight": (200, "ExtraLight"),
+    "light": (300, "Light"),
+    "normal": (400, "Regular"),
+    "medium": (500, "Medium"),
+    "semibold": (600, "SemiBold"),
+    "bold": (700, "Bold"),
+    "extrabold": (800, "ExtraBold"),
+    "black": (900, "Black"),
+}
 
 
 def _tailwind_length(value: str) -> float | None:
@@ -656,6 +667,13 @@ def _tailwind_length(value: str) -> float | None:
         return None
     amount = float(number.group(1))
     return amount * 16 if number.group(2) in ("rem", "em") else amount
+
+
+def _tailwind_color(raw: str) -> str | None:
+    if raw.startswith("#"):
+        return raw
+    fallback = re.search(r",\s*(#[0-9a-fA-F]{3,8})\)", raw)
+    return fallback.group(1) if fallback else None
 
 
 def inline_text_style(classes: list[str]) -> dict[str, Any]:
@@ -670,8 +688,10 @@ def inline_text_style(classes: list[str]) -> dict[str, Any]:
                 value = _tailwind_length(size.group(1))
                 if value:
                     style["fontSize"] = value
-            elif color and color.group(1).startswith("#"):
-                style["color"] = color.group(1)
+            elif color:
+                value = _tailwind_color(color.group(1))
+                if value:
+                    style["color"] = value
             elif _tailwind_length(inner):
                 style["fontSize"] = _tailwind_length(inner)
             continue
@@ -700,11 +720,15 @@ def inline_text_style(classes: list[str]) -> dict[str, Any]:
         if "italic" in token:
             style["fontStyle"] = "Italic"
             continue
-        if token in ("font-normal", "font-light", "font-thin", "font-extralight"):
-            style["fontWeight"] = 400
+        if token.startswith("font-") and token[5:] in TAILWIND_WEIGHTS:
+            weight, name = TAILWIND_WEIGHTS[token[5:]]
+            style["fontWeight"] = weight
+            if style.get("fontStyle") in (None, "normal"):
+                style["fontStyle"] = name
             continue
         if SIMPLY_BOLD_WEIGHT_RE.search(token) or token == "font-bold":
             style["fontWeight"] = 700
+            style.setdefault("fontStyle", "Bold")
     if "fontWeight" not in style and style.get("fontStyle") not in (None, "normal"):
         style["fontWeight"] = 500
     return style
@@ -759,6 +783,19 @@ def collapse_inline_text(nodes: list[dict[str, Any]], metadata_ids: set[str] | N
             node["rawText"] = "".join(child.get("rawText", "") for child in runs)
         # The runs are gone as layers: their text belongs to this node's box.
         node["mergedRuns"] = [child["id"] for child in runs]
+        pieces = [child.get("edgeText") or child.get("text", "") for child in runs]
+        if len(pieces) > 1 and "".join(pieces) == node.get("text"):
+            inline_runs: list[dict[str, Any]] = []
+            offset = 0
+            for child, piece in zip(runs, pieces):
+                inline_runs.append({
+                    "text": piece,
+                    "start": offset,
+                    "end": offset + len(piece),
+                    "style": inline_text_style(child.get("classTokens", [])),
+                })
+                offset += len(piece)
+            node["inlineRuns"] = inline_runs
 
 
 def repair_runs(runs: list[str]) -> str:
@@ -789,7 +826,20 @@ def effective_text_style(context: dict[str, Any] | None,
         "letterSpacing": groups["appearance"].get("letterSpacing", {}).get("value"),
         "color": groups["fill"].get("color", {}).get("value"),
     }
-    inline = (context or {}).get("inlineStyle") or {}
+    inline = dict((context or {}).get("inlineStyle") or {})
+    runs = (context or {}).get("inlineRuns") or []
+    if runs:
+        # The longest run owns the box's base style. A paragraph that says
+        # `text-[0px]` and inherits a placeholder fill would otherwise paint
+        # the whole layer in that placeholder instead of the visible copy.
+        longest = max(enumerate(runs),
+                      key=lambda pair: (len(str(pair[1].get("text") or "")), pair[0]))[1]
+        longest_style = longest.get("style") or {}
+        for key in ("fontFamily", "fontStyle", "fontWeight", "fontSize",
+                    "lineHeight", "color"):
+            if key in longest_style:
+                style[key] = longest_style[key]
+                inline.pop(key, None)
     if not inline:
         return style
     for key in ("fontFamily", "fontSize", "lineHeight", "letterSpacing", "color"):
@@ -1786,6 +1836,7 @@ def merge_nodes(root: dict[str, Any], metadata_nodes: list[dict[str, Any]],
                 "lineHeight": style["lineHeight"],
                 "letterSpacing": style["letterSpacing"],
                 "color": style["color"],
+                "inlineRuns": (context or {}).get("inlineRuns") or [],
                 "align": groups["alignment"].get("textAlign", {}).get("value"),
                 "alignV": groups["alignment"].get("textAlignVertical", {}).get("value"),
             }

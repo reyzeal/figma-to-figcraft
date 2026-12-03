@@ -1,6 +1,6 @@
 # FigCraft emission
 
-Emission consumes `dfs-scan.json`. It never goes back to a screenshot for geometry or style.
+Emission consumes `dfs-scan.json`. It never goes back to a screenshot for geometry or style. Verification belongs in [`verification.md`](verification.md), and error recovery belongs in [`troubleshooting.md`](troubleshooting.md).
 
 ## Command
 
@@ -8,10 +8,11 @@ Emission consumes `dfs-scan.json`. It never goes back to a screenshot for geomet
 python3 <skill>/scripts/dfs_to_plan.py \
   --scan /absolute/workdir/dfs-scan.json \
   --out /absolute/workdir/figcraft-plan.json \
-  --build-spec /absolute/workdir/build-spec.json
+  --build-spec /absolute/workdir/build-spec.json \
+  --layout-filter /absolute/workdir/layout-filter.json
 ```
 
-`--strict` exits 1 when any node is unresolved, has a hard geometry gap, or has an unsupported primitive. Use it before a build attempt.
+Pass the same `--layout-filter` the builder gets, because the plan must describe the tree the builder creates. `--strict` exits 1 when any node is unresolved, has a hard geometry gap, or has an unsupported primitive. Use it before a build attempt.
 
 ## Plan
 
@@ -118,40 +119,6 @@ python3 <skill>/scripts/asset_coordinate_fixes.py \
 
 Review `asset-coordinate-fixes.json` before applying. An asset with `status: "downloaded"` or `"cached"` and a valid `path` is placeable. A missing local file stays a gap. Do not invent an SVG path for a raster asset.
 
-## Verification
+## Verification and failures
 
-Render the FigCraft result and the Figma reference at the same target width from `raw/fetch.json`. `fetch` asks Figma for `maxDimension` = `--target-width`, so `reference.png` is 1:1 with the export; a reference captured without it is capped at 1024 px on the long edge and every downstream number then compares two scales. Verify the two sizes match (`pixel_probe.py` reports them) before trusting a score. Record numbers in `<workdir>/verify.json`:
-
-- root `figcraft_compare_design` score and mismatched node ids.
-- `figcraft_compare_design_mask` score for each fixed ancestor.
-- tool names actually used: `figcraft-cli mcp` uses unprefixed `design_context`/`export`; the gateway uses `figcraft_design_context`/`figcraft_export`.
-
-Use helpers for the repeated inspection work instead of inline Python:
-
-```bash
-python3 <skill>/scripts/workdir_report.py \
-  --workdir /absolute/workdir --ids 12242,12388
-python3 <skill>/scripts/text_literal_check.py \
-  --workdir /absolute/workdir --strict
-python3 <skill>/scripts/pixel_probe.py \
-  --ref /absolute/workdir/reference.png \
-  --built /absolute/workdir/figcraft-built.png \
-  --target-width 1280 bbox --region 960,670,1032,710 --predicate dark
-```
-
-`pixel_probe.py` takes root coordinates. Its actions are `sample`, `histogram`, `bbox`, `rows` and `grid`. Its predicates are `dark`, `nonwhite`, `gray`, `purple`, `orange` and `colored`. `workdir_report.py --ids` maps FigCraft ids back to Figma refs using `build-direct-result.json`. `text_literal_check.py --strict` exits 1 when a parser wrapper survives into emitted text.
-
-Fix the scan or emission rule that produced the mismatch. Re-run `dfs_scan.py` after any source correction. Stop after three failed correction iterations on the same issue and report it.
-
-## Failure rules
-
-- `missing-position`, `missing-width`, `missing-height`: report the Figma layer id and leave it unresolved.
-- `metadata-node-missing`: the layer came only from design context. It stays in the scan but contributes no geometry unless a class supplies one.
-- `merged-into-parent`: an asset leaf whose fill and geometry are hosted by the nearest explicitly sized wrapper. The wrapper emits the vector; the leaf is not created.
-- `missing-asset-file`: the URL exists but no local file was downloaded after the staged merge. Do not substitute a generated icon.
-- `hidden-node`: keep the node for audit; emit it with `visible: false`.
-- `orphan-node`: the context node could not be attached to the metadata tree. Inspect the design context before emitting it.
-- `unsupported-primitive`: the source type has no direct counterpart. Keep it in `containers` and report it; do not approximate it with a frame.
-- `Fill needs an auto layout parent`: strip `sizingH`, `sizingV` and `absolute` from children of static parents, or allowlist the parent.
-- `unsupported image: unrecognized image format`: SVG was sent to `image.place`. Use `file.import` plus `node.reparent`, and set absolute coordinates after reparenting.
-- `icon art clipped at its own corner`: the imported frame clips the art with its own bounds, which are the SVG's populated bounds and can start at -0.5 (Figma exports stroke icons with a half-pixel bleed). The placers set `clip: false` on the imported wrapper unless the source is a rounded avatar wrapper; anything drawn as a crop needs the source's own `clipPath` to decide it.
+Render comparisons, geometry gates, repair and position checks are in [`verification.md`](verification.md). Gap codes, build errors and recovery rules are in [`troubleshooting.md`](troubleshooting.md).

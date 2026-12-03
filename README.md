@@ -46,7 +46,7 @@ Useful flags:
 
 Before touching FigCraft, the command writes `build-spec-original.json`, `layout-offset.json`, an initial `build-spec.json` and `figcraft-plan.json`. It then builds or rebuilds the frame, applies inline text-run styles, rewrites `build-spec.json` with the child coordinates actually used, and writes `asset-placement-ready.json` / `asset-execution-plan.json` before placing assets. It dry-runs and applies execution, exports, compares with the Figma reference, and fails unless the shape/position geometry gate passes. `port-run.json` records steps, warnings, timing, reused root id, geometry verdict and comparison numbers.
 
-A failed asset that no emitted node references is a warning. A failed asset that **is** referenced is fatal. If `status: fail` appears, repair the helper or its test and rerun the single command. Do not hand-edit the generated JSON or patch the document manually.
+A failed asset that no emitted node references is a warning. A failed asset that **is** referenced is fatal. If `status: fail` appears, repair the helper or its test and rerun the single command. Do not hand-edit the generated JSON or patch the document manually. Partial runs live in [`docs/manual-flow.md`](docs/manual-flow.md); gates and repair live in [`docs/verification.md`](docs/verification.md).
 
 `assets` executes each placement as a small transaction. It journals every command and created node id, checkpoints after each asset, and rolls back a failed asset (including deleting an orphaned import root) before continuing. More than one asset is placed through one `batch` call with `onError: continue`; imported targets are verified in a second batch, and placeholders are deleted in a third. `$imported`, `$importedChild` and `$placed` become batch `$ref` aliases. Dry runs and single-asset plans keep the sequential path. The placeholder is deleted only after the imported root and child are verified. `asset-execution-result.json` reports `pass` (exit 0), `partial` (exit 2, some assets committed) or `fail` (exit 1, none committed or a session error). An interrupted asset recorded as `running` in the journal is compensated on the next non-dry run.
 
@@ -96,6 +96,7 @@ A failed asset that no emitted node references is a warning. A failed asset that
 10. Place multiple assets in one `batch`, never one MCP round trip per asset. Verify before deleting placeholders, and keep per-asset rollback.
 11. Widen a text layer for the fallback face without widening its ancestors; an ancestor that would crop it gets `clip: false` instead. Inline spans become `text.style` ranges, not a single painted layer.
 12. Report measured render comparisons, not adjectives.
+13. Inspect FigCraft with MCP before any mutation. Confirm the target file and page, ask the user if either is uncertain, and place the result so it does not cover an existing frame.
 
 The full contract is in [`SKILL.md`](SKILL.md).
 
@@ -144,12 +145,17 @@ Optional:
 
 ```text
 figma-to-figcraft/
-├── SKILL.md                    # runtime contract, one-shot workflow and failure rules
+├── SKILL.md                    # runtime contract, non-negotiables and one-shot command
 ├── assets/icon.webp            # project icon shown in this README
 ├── docs/
 │   ├── figma-acquisition.md    # session, metadata, context, screenshot, page cache
 │   ├── dfs-schema.md           # exact dfs-scan.json contract
-│   └── figcraft-emission.md    # plan, build spec, asset placement, verification
+│   ├── figcraft-emission.md    # plan rules and build spec
+│   ├── manual-flow.md          # partial runs for helper debugging
+│   ├── verification.md         # render comparison, geometry, repair, position
+│   ├── workdir-artifacts.md    # generated file inventory
+│   ├── helpers-and-tests.md    # helper inventory and validation commands
+│   └── troubleshooting.md      # gap codes, build errors and recovery
 ├── scripts/
 │   ├── figcraft.py             # CLI: run + prepare/build/plan/assets/verify/geometry
 │   ├── figcraft_wiring.py      # handlers and coordinate arithmetic behind the CLI
@@ -204,10 +210,15 @@ There is no `scripts/vendor/` directory. All helpers are first-class files in `s
 
 ## Documentation
 
-- [`SKILL.md`](SKILL.md) — runtime contract, non-negotiables, failure rules and helper index.
-- [`docs/figma-acquisition.md`](docs/figma-acquisition.md) — Figma URL inputs, session reuse, cache flags and source shapes.
-- [`docs/dfs-schema.md`](docs/dfs-schema.md) — node fields, geometry, layout, payloads and gap codes.
-- [`docs/figcraft-emission.md`](docs/figcraft-emission.md) — plan rules, build spec, asset placement and verification.
+- [`SKILL.md`](SKILL.md): runtime contract, non-negotiables and one-shot command.
+- [`docs/figma-acquisition.md`](docs/figma-acquisition.md): Figma URL inputs, session reuse, cache flags and source shapes.
+- [`docs/dfs-schema.md`](docs/dfs-schema.md): node fields, geometry, layout, payloads and gap codes.
+- [`docs/figcraft-emission.md`](docs/figcraft-emission.md): plan rules and build spec.
+- [`docs/manual-flow.md`](docs/manual-flow.md): acquire, scan, plan, build and place steps for debugging.
+- [`docs/verification.md`](docs/verification.md): render comparison, geometry gate, repair and position checks.
+- [`docs/workdir-artifacts.md`](docs/workdir-artifacts.md): every generated file and its role.
+- [`docs/helpers-and-tests.md`](docs/helpers-and-tests.md): helper inventory, regression tests and validation commands.
+- [`docs/troubleshooting.md`](docs/troubleshooting.md): gap codes, build errors and recovery rules.
 
 ## Development and testing
 

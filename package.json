@@ -1,0 +1,10 @@
+{
+  "name": "@reyzeal/figma-to-figcraft",
+  "version": "0.1.0",
+  "description": "Pi skill for porting Figma frames into FigCraft",
+  "license": "MIT",
+  "keywords": ["pi-package", "figma", "figcraft"],
+  "pi": {
+    "skills": ["./"]
+  }
+}

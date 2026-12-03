@@ -1754,7 +1754,8 @@ def merge_nodes(root: dict[str, Any], metadata_nodes: list[dict[str, Any]],
             gaps.append("merged-into-parent")
         if primitive == "text" and not text.strip():
             gaps.append("missing-text-value")
-        if assets and all(not item.get("path") for item in assets):
+        if assets and all(not item.get("path") for item in assets) \
+                and not any(item.get("status") == "pending" for item in assets):
             gaps.append("missing-asset-file")
 
         vector: dict[str, Any] = {}

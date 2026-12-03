@@ -57,11 +57,16 @@ A failed asset that no emitted node references is a warning. A failed asset that
              v
   acquire: session + metadata + context + screenshot
              |
-             v
+             +--> download_assets (starts once design context is stable)
+             |          |
+             v          |
   dfs_scan: every node, preorder DFS, explicit gaps
-             |
-             v
+             |          |
+             v          |
   dfs_to_plan: direct primitives + build spec
+             |          |
+             v          v
+  merge staged download results into the annotated asset map
              |
              v
   wiring: offset JSON + placement JSON  <-- all arithmetic here
@@ -79,6 +84,7 @@ A failed asset that no emitted node references is a warning. A failed asset that
 2. Work in an explicit absolute directory outside `$HOME`.
 3. Keep Figma read-only.
 4. Scan every node under the target frame, including hidden nodes, instance sublayers and synthetic wrappers.
+5. Download assets in a staging map while scan/plan runs; merge only after the plan has annotated node refs.
 5. Never invent geometry. Metadata wins; context classes are fallbacks with source evidence.
 6. Only directly mappable primitives are emitted. Unsupported types stay in the audit, not in the layer tree.
 7. Only asset leaves are `merged-into-parent`; a sized wrapper remains its own layer.

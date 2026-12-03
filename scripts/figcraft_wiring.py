@@ -23,6 +23,8 @@ import json
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -43,6 +45,13 @@ from asset_placer import (  # noqa: E402
     substitute,
 )
 from mcp_client import Client  # noqa: E402
+from pipeline_async import (  # noqa: E402
+    STAGING_MAP,
+    clear_sources,
+    merge_asset_maps,
+    pending_asset_map,
+    wait_for_sources,
+)
 
 TEXT_CHECK = SCRIPTS / "text_literal_check.py"
 BUILD_DIRECT = SCRIPTS / "build_direct.py"
@@ -69,8 +78,10 @@ def dump(path: Path, value: Any) -> None:
 
 def run_script(script: Path, argv: list[object], check: bool = True) -> dict[str, Any]:
     command = [sys.executable, str(script), *[str(value) for value in argv]]
+    started_at = datetime.now(timezone.utc).isoformat()
     completed = subprocess.run(command, text=True, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT)
+    finished_at = datetime.now(timezone.utc).isoformat()
     output = completed.stdout.strip()
     payload = None
     if output:
@@ -89,7 +100,8 @@ def run_script(script: Path, argv: list[object], check: bool = True) -> dict[str
     if check and not output:
         raise RuntimeError(f"{script.name} {' '.join(str(v) for v in argv[:2])} "
                            f"exited 0 without reporting anything")
-    return {"code": completed.returncode, "output": output, "json": payload}
+    return {"code": completed.returncode, "output": output, "json": payload,
+            "startedAt": started_at, "finishedAt": finished_at}
 
 
 def plan_asset_vars(plan: dict[str, Any]) -> set[str]:
@@ -1443,6 +1455,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     def record(name: str, result: dict[str, Any], fatal: bool = True,
                attempt: int | None = None) -> dict[str, Any]:
         entry: dict[str, Any] = {"step": name, "code": result["code"]}
+        if result.get("startedAt") and result.get("finishedAt"):
+            entry["startedAt"] = result["startedAt"]
+            entry["finishedAt"] = result["finishedAt"]
         if attempt is not None:
             entry["attempt"] = attempt
         if result["json"] is not None:
@@ -1469,11 +1484,25 @@ def cmd_run(args: argparse.Namespace) -> int:
         if getattr(args, "refresh_page_cache", False):
             acquire_argv += ["--refresh-page-cache"]
 
-        acquire_result = run_script(ACQUIRE, acquire_argv, check=False)
-        record("acquire", acquire_result, fatal=False, attempt=1)
-        if acquire_result["code"]:
+        # The filter is an input to the plan, not something derived from it, so
+        # it is written before the scan-to-plan step that reads it.
+        layout_refs = [value.strip() for value in args.layout_refs.split(",") if value.strip()]
+        dump(workdir / "layout-filter.json", layout_refs)
+        report["steps"].append({"step": "layout_filter", "result": {"refs": layout_refs}})
+
+        clear_sources(workdir)
+        staging_map = (workdir / STAGING_MAP).resolve()
+        staging_map.unlink(missing_ok=True)
+
+        def acquire_with_retry() -> dict[str, Any]:
+            result = run_script(ACQUIRE, acquire_argv, check=False)
+            record("acquire", result, fatal=False, attempt=1)
+            if not result["code"]:
+                report["acquireAttempts"] = 1
+                return result
             # A stale Figma MCP session can return malformed SSE repeatedly.
             # Retry once with a fresh session before declaring the run broken.
+            clear_sources(workdir)
             retry_argv: list[object] = []
             skip_value = False
             for value in acquire_argv:
@@ -1484,39 +1513,60 @@ def cmd_run(args: argparse.Namespace) -> int:
                     skip_value = True
                     continue
                 retry_argv.append(value)
-            acquire_result = run_script(ACQUIRE, retry_argv, check=False)
-            record("acquire", acquire_result, attempt=2)
-        else:
-            report["acquireAttempts"] = 1
-        if acquire_result["code"] == 0:
-            report["acquireAttempts"] = 2 if len(
-                [step for step in report["steps"] if step["step"] == "acquire"]) == 2 else 1
+            result = run_script(ACQUIRE, retry_argv, check=False)
+            record("acquire", result, attempt=2)
+            report["acquireAttempts"] = 2
+            return result
 
-        download = run_script(DOWNLOAD_ASSETS, ["--workdir", workdir, "--workers", 4],
-                              check=False)
-        record("download_assets", download, fatal=False)
-        if download["code"]:
-            report["warnings"].append(
-                {"code": "asset-download-failures",
-                 "message": "classifying failed assets against the emitted plan"})
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            acquire_future = pool.submit(acquire_with_retry)
+            metadata_path = workdir / "raw/metadata.txt"
+            context_path = workdir / "raw/design-context.txt"
+            wait_for_sources([metadata_path, context_path],
+                             done=lambda: acquire_future.done(), timeout=900.0)
 
-        # The filter is an input to the plan, not something derived from it, so
-        # it is written before the scan-to-plan step that reads it.
-        layout_refs = [value.strip() for value in args.layout_refs.split(",") if value.strip()]
-        dump(workdir / "layout-filter.json", layout_refs)
-        report["steps"].append({"step": "layout_filter", "result": {"refs": layout_refs}})
+            context_source = context_path.read_text(encoding="utf-8")
+            asset_map_path = workdir / "asset-map.json"
+            base_map = load(asset_map_path) if asset_map_path.is_file() else {}
+            base_map["assets"] = pending_asset_map(context_source)
+            dump(asset_map_path, base_map)
+            dump(staging_map, {"assets": base_map["assets"]})
 
-        record("dfs_scan", run_script(DFS_SCAN, [
-            "--workdir", workdir, "--node-id", args.node_id,
-            "--out", workdir / "dfs-scan.json", "--strict"]))
-        record("dfs_to_plan", run_script(DFS_TO_PLAN, [
-            "--scan", workdir / "dfs-scan.json",
-            "--out", workdir / "figcraft-plan.json",
-            "--build-spec", workdir / "build-spec.json",
-            "--asset-map", workdir / "asset-map.json",
-            # The plan has to describe the tree the builder will create, and the
-            # builder keeps auto layout only for the refs in this list.
-            "--layout-filter", workdir / "layout-filter.json", "--strict"]))
+            # The download writes to a staging map so it cannot race the plan's
+            # nodeRef annotations in the main map. Scan can use the pending
+            # URLs immediately, without waiting for the screenshot fetch.
+            download_future = pool.submit(run_script, DOWNLOAD_ASSETS, [
+                "--workdir", workdir, "--map", staging_map, "--workers", 4,
+            ], False)
+            scan_future = pool.submit(run_script, DFS_SCAN, [
+                "--workdir", workdir, "--node-id", args.node_id,
+                "--out", workdir / "dfs-scan.json", "--strict",
+            ])
+            scan_result = scan_future.result()
+            record("dfs_scan", scan_result)
+            record("dfs_to_plan", run_script(DFS_TO_PLAN, [
+                "--scan", workdir / "dfs-scan.json",
+                "--out", workdir / "figcraft-plan.json",
+                "--build-spec", workdir / "build-spec.json",
+                "--asset-map", workdir / "asset-map.json",
+                # The plan has to describe the tree the builder will create, and the
+                # builder keeps auto layout only for the refs in this list.
+                "--layout-filter", workdir / "layout-filter.json", "--strict"]))
+
+            download = download_future.result()
+            record("download_assets", download, fatal=False)
+            if download["code"]:
+                report["warnings"].append(
+                    {"code": "asset-download-failures",
+                     "message": "classifying failed assets against the emitted plan"})
+            downloaded = load(staging_map) if staging_map.is_file() else None
+            dump(asset_map_path, merge_asset_maps(load(asset_map_path), downloaded))
+            report["steps"].append({"step": "merge_asset_map",
+                                    "result": {"staging": str(staging_map)}})
+            acquire_result = acquire_future.result()
+            if acquire_result["code"]:
+                raise RuntimeError(f"acquire failed ({acquire_result['code']}): "
+                                   f"{acquire_result['output'][-2000:]}")
 
         plan = load(workdir / "figcraft-plan.json")
         if plan.get("unresolved"):

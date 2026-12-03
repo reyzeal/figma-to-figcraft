@@ -1,6 +1,6 @@
 ---
 name: figma-to-figcraft
-description: "Port a Figma frame into FigCraft with one compact scripted run: acquire, DFS scan, precompute all x/y JSON, build, place assets, export and verify. Use for Figma-to-FigCraft ports that need a complete DFS node audit and only directly mappable FigCraft primitives."
+description: "Port a Figma frame into FigCraft with one compact scripted run: acquire with concurrent asset download, DFS scan, precompute all x/y JSON, build, place assets, export and verify. Use for Figma-to-FigCraft ports that need a complete DFS node audit and only directly mappable FigCraft primitives."
 allowed-tools: Read Write Edit Glob Grep Bash
 ---
 
@@ -49,7 +49,9 @@ python3 <skill>/scripts/figcraft.py run \
 
 `--figcraft-page-id` defaults to the current FigCraft page from `inspect_document`; pass it explicitly when that is not the target page. `--offset-x` / `--offset-y` place the new frame away from existing frames. `--layout-refs` is a comma-separated allowlist of Figma ref prefixes allowed to keep auto layout; the default is empty (`[]`). `--page-id` skips the Figma page search, and `--session-id` reuses a session; acquisition retries once with a fresh session if that session fails. `--lookup-workers` bounds parallel Figma page lookups (default 8); `--refresh-page-cache` ignores the cached page report.
 
-The command writes every arithmetic artifact **before** mutating FigCraft: `build-spec-original.json`, `layout-offset.json`, `build-spec.json`, `figcraft-plan.json` (dict form), `asset-placement-ready.json` and `asset-execution-plan.json`. It then builds, dry-runs asset execution, applies it, exports the new frame and runs measured verification. `port-run.json` is the final evidence: every step, warnings and comparison numbers.
+Once `raw/metadata.txt` and `raw/design-context.txt` are stable, the command seeds pending asset URLs, starts `download_assets.py` into `asset-map.download.json`, and runs `dfs_scan.py` / `dfs_to_plan.py` while the download continues. After the plan annotates `nodeRef`/`nodeRefs`/`nodeIndices`, the staged results are merged into `asset-map.json`, so placement sees both downloaded paths and plan refs. Pending assets do not trigger `missing-asset-file`; failed assets still do.
+
+The command writes every arithmetic artifact **before** mutating FigCraft: `build-spec-original.json`, `layout-offset.json`, `build-spec.json`, `figcraft-plan.json` (dict form), `asset-placement-ready.json` and `asset-execution-plan.json`. It then builds, dry-runs asset execution, applies it, exports the new frame and runs measured verification. `port-run.json` is the final evidence: every step, warnings, step timing and comparison numbers.
 
 A failed asset that no emitted node references is a warning. A failed asset that **is** referenced is fatal. If the one-shot run reports `status: fail`, repair the helper or its test and rerun the single command. Do not hand-edit generated JSON, write inline placement code, or patch the document manually.
 
@@ -297,7 +299,8 @@ A measured parent that says only where it sits still owns a content box, so its 
 | `scripts/layout_validator.py` | Compare each node's position and size, in the root frame's space and in its parent's. Aligns the two roots first so a page offset is not scored, divides offsets by the reference box, tolerates sub-pixel text and unchanged text flow. Writes `layout-report.json`. |
 | `scripts/aspect_ratio_repair.py` | Turn `distortion-report.json` into safe size corrections. Preserved-aspect roles only; text, layout roles, cropped images and single-hug-axis nodes are refused with a reason. Writes `repair-plan.json`, `repair-journal.json` and `build-spec-repaired.json`; never edits the FigCraft document or the pre-repair spec. |
 | `scripts/asset_transaction.py` | Per-asset transaction journal: checkpoints, compensation records, interrupted-asset recovery and final status. |
-| `tests/test_dfs_scan.py` | Regression tests for DFS parsing, tri-state conditional asset visibility (`active`/`inactive`/`unknown`, including nested `&&` and ternary branches), and explicit-sized asset leaf hosts. |
+| `tests/test_dfs_scan.py` | Regression tests for DFS parsing, tri-state conditional asset visibility (`active`/`inactive`/`unknown`, including nested `&&` and ternary branches), explicit-sized asset leaf hosts, and pending-vs-failed asset gaps. |
+| `tests/test_pipeline_async.py` | Regression tests for early pending asset maps, staged map merge, source readiness and stale-source cleanup. |
 | `tests/test_helpers.py` | Regression tests for all helpers. Run with the main test file before delivery. |
 | `tests/test_asset_transactions.py` | Regression tests for rollback, verification gate, partial status, recovery and dry-run isolation. |
 | `tests/test_acquisition.py` | Regression tests for MCP SSE retry, bounded asset downloads and deterministic page search. |

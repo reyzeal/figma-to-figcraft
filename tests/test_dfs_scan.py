@@ -168,6 +168,28 @@ class TestDfsScan(unittest.TestCase):
         self.assertEqual([node["dfsIndex"] for node in nodes], list(range(len(nodes))))
         self.assertIn("hidden-node", by_id["1:4"]["gaps"])
 
+    def test_pending_asset_is_not_reported_as_missing_file(self) -> None:
+        pending = {"assets": {"imgArrow": {
+            "url": "https://example.com/arrow.svg",
+            "path": None, "status": "pending",
+        }}}
+        nodes, _ = dfs_scan.merge_nodes(self.root, self.metadata_nodes,
+                                        self.context_nodes, pending)
+        by_id = {node["id"]: node for node in nodes}
+        self.assertIn("imgArrow", [a["var"] for a in by_id["1:5"]["assets"]])
+        self.assertNotIn("missing-asset-file", by_id["1:5"]["gaps"])
+        self.assertNotIn("missing-asset-file",
+                         by_id["1:2/jsx:Icon:3"]["gaps"])
+
+        failed = {"assets": {"imgArrow": {
+            "url": "https://example.com/arrow.svg",
+            "path": None, "status": "failed",
+        }}}
+        nodes, _ = dfs_scan.merge_nodes(self.root, self.metadata_nodes,
+                                        self.context_nodes, failed)
+        by_id = {node["id"]: node for node in nodes}
+        self.assertIn("missing-asset-file", by_id["1:5"]["gaps"])
+
     def test_raster_asset_is_a_vector_and_unknown_metadata_type_is_unsupported(self) -> None:
         nodes, _ = dfs_scan.merge_nodes(self.root, self.metadata_nodes, self.context_nodes, ASSET_MAP)
         by_id = {node["id"]: node for node in nodes}

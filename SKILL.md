@@ -41,6 +41,7 @@ Do not write one-off Python or shell snippets for artifact inspection, id mappin
 14. Execute multiple asset placements in one FigCraft `batch` call, not one round trip per asset. Use `$ref` aliases for created ids, verify imported targets in a second batch, delete placeholders in a third, and keep per-asset rollback with `onError: "continue"`.
 15. A text layer that needs fallback-face width is widened on the layer itself. Never widen its ancestors to make room: that moves measured siblings. Let an ancestor that would crop the label set `clip: false`. Inline spans keep their own colors and weights as `text.style` ranges applied after build.
 16. Before any FigCraft mutation, use FigCraft MCP to inspect the file, page and layer state. The target file and page must be certain. Ask the user when either is not explicit or cannot be confirmed. Choose `--figcraft-page-id`, `--offset-x` / `--offset-y` and frame reuse or `--fresh-frame` so the result does not cover an existing frame.
+17. Aim the ported frame at the centre of the view the user currently has open, not at a hard-coded page origin. Use `figcraft_inspect_ui()` for the active canvas rect and zoom, and `figcraft_inspect_document()` for the `absoluteBounds` of top-level layers. Choose `--offset-x` / `--offset-y` so the frame centre lands there when that spot is free. If the centre is occupied, shift the frame by the smallest margin that clears the nearest blocking layer and keep it inside the visible canvas. Never cover an existing layer to preserve centring. Ask the user when the intended view is uncertain.
 
 ## Workflow
 
@@ -68,7 +69,7 @@ python3 <skill>/scripts/figcraft.py run \
 | `--description` | Scan description. Default: `DFS scan for FigCraft port`. |
 | `--density`, `--target-width` | Acquisition density and reference width. Defaults: `0.8` and `1280`. |
 
-Before the run, use FigCraft MCP to inspect the current file, page and existing top-level layers. Confirm the target file and page, and ask the user if either is uncertain. Select the page explicitly and choose a position or frame reuse that leaves existing frames uncovered. A rerun rebuilds the previous frame by design; `--fresh-frame` is only for a genuinely new frame.
+Before the run, use FigCraft MCP to inspect the current file, page and existing top-level layers. Confirm the target file and page, and ask the user if either is uncertain. Select the page explicitly and choose a position or frame reuse that leaves existing frames uncovered. Prefer the centre of the open viewport as the placement target, then shift the frame just enough to clear the nearest existing layer instead of covering it. A rerun rebuilds the previous frame by design; `--fresh-frame` is only for a genuinely new frame.
 
 What the command does:
 

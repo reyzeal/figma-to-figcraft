@@ -102,7 +102,7 @@ python3 <skill>/scripts/asset_placer.py \
   --apply
 ```
 
-For live MCP work, inspect the FigCraft file, page and existing top-level layers with `inspect_document` before any mutation. If the target file or page is not certain, stop and ask the user. Select the target page explicitly and choose a position or frame reuse that leaves existing frames uncovered. Omit `--document` when the bundled client cannot resolve a numeric document id. SVG assets use `file.import` then `node.reparent`; set absolute coordinates after reparenting.
+For live MCP work, inspect the FigCraft file, page and existing top-level layers with `inspect_document` before any mutation. If the target file or page is not certain, stop and ask the user. Select the target page explicitly and choose a position for the new frame that leaves existing frames uncovered. Omit `--document` when the bundled client cannot resolve a numeric document id. SVG assets use `file.import` then `node.reparent`; set absolute coordinates after reparenting.
 
 Keep the plan's `dfsRef` on every emitted node. It is the audit trail back to the Figma layer.
 

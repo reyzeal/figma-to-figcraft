@@ -6,7 +6,7 @@ Use these helpers instead of one-off Python or shell snippets for artifact inspe
 
 | Script | Purpose |
 | --- | --- |
-| `scripts/figcraft.py` | Command-line entry: one-shot `run` plus `prepare`, `build`, `plan`, `assets`, `verify`, `geometry` subcommands. `run` rebuilds the previous frame by default; `--fresh-frame` creates a new one. `plan` emits canonical root-relative geometry with nested-parent conversion; `geometry` checks aspect ratio and position. |
+| `scripts/figcraft.py` | Command-line entry: one-shot `run` plus `prepare`, `build`, `plan`, `assets`, `verify`, `geometry` subcommands. `run` always creates a new frame in the target file/page; existing frames are never selected, moved or deleted. `plan` emits canonical root-relative geometry with nested-parent conversion; `geometry` checks aspect ratio and position. |
 | `scripts/pipeline_async.py` | Seed pending asset URLs from design context, wait for stable sources and merge the staged download results into the annotated `asset-map.json`. |
 | `scripts/text_layout.py` | Repair text boxes against the installed fallback face and turn spec `textRuns` into `text.style` range commands applied after the text layers exist. |
 | `scripts/workdir_report.py` | Artifact sizes, source info, asset failures, scan gaps, plan and spec counts, build errors, placement failures and FigCraft id to Figma ref reverse map. |

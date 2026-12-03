@@ -1384,9 +1384,8 @@ def child_relative_spec(spec: dict[str, Any], root_id: int,
     The build sends a spec node's `x`/`y` straight to `create_node`, and
     FigCraft reads them as relative to the parent frame. A root-relative spec
     therefore only lands children correctly while the root box sits at the
-    spec's own origin. Moving the root afterwards (a reused frame, a file whose
-    frames sit elsewhere on the page) keeps the box but breaks every child by
-    the page delta, so the positions are recomputed from the ids that exist.
+    spec's own origin. A run creates the root at the requested offset, so the
+    child coordinates are recomputed from the ids that actually exist.
 
     A node whose parent id is unknown keeps its spec position rather than
     guessing; that layer is already reported as missing by the build.
@@ -1441,25 +1440,6 @@ def child_relative_spec(spec: dict[str, Any], root_id: int,
         node["geometry"] = geometry
     shifted["repositionedChildren"] = moved
     return shifted
-
-
-def reusable_root(client, page_id: int) -> dict[str, Any] | None:
-    """The frame a rerun should rebuild into instead of adding another one.
-
-    Test runs used to leave their frame behind, so a document accumulated one
-    stacked `Page` per run. Reusing the frame keeps the page as it was left:
-    same place, same size, children replaced.
-    """
-    document = client.tool("inspect_document", {})
-    for page in document.get("pages") or []:
-        if page.get("id") != page_id:
-            continue
-        frames = [child for child in page.get("children") or []
-                  if isinstance(child, dict) and child.get("type") == "FRAME"]
-        if not frames:
-            return None
-        return max(frames, key=lambda frame: frame.get("id") or 0)
-    return None
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -1627,9 +1607,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         with Client(client_name="figma-to-figcraft-run") as client:
             document = client.tool("inspect_document", {})
+        if not isinstance(document, dict):
+            raise ValueError("no open FigCraft file; ask the user which file and page to use")
         page_id = args.figcraft_page_id if args.figcraft_page_id is not None else document.get("currentPage")
         if not isinstance(page_id, int):
-            raise ValueError(f"no FigCraft page id: {page_id}")
+            raise ValueError("no FigCraft page in the open file; ask the user which page to use")
         report["figcraftPageId"] = page_id
 
         common = ["--workdir", workdir, "--source-spec", "build-spec-original.json",
@@ -1637,31 +1619,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         record("prepare", run_script(CLI, [
             "prepare", *common, "--offset-x", args.offset_x, "--offset-y", args.offset_y]))
 
-        # Reuse the frame a previous run built instead of appending another one
-        # beside it: a rerun has to leave the page where it found it.
-        reuse = not getattr(args, "fresh_frame", False)
-        target = None
-        if reuse:
-            with Client(client_name="figma-to-figcraft-run-reuse") as client:
-                target = reusable_root(client, page_id)
-        if isinstance(target, dict) and isinstance(target.get("id"), int):
-            root_id = target["id"]
-            report["reusedRootId"] = root_id
-            report["steps"].append({"step": "reuse_root",
-                                    "result": {"id": root_id, "name": target.get("name")}})
-            with Client(client_name="figma-to-figcraft-run-clear") as client:
-                client.tool("run_command", {"command": "transform.moveTo",
-                                            "params": {"ids": [root_id],
-                                                       "x": args.offset_x,
-                                                       "y": args.offset_y}})
-                cleared = client.tool("run_command", {"command": "edit.delete",
-                                                      "params": {"ids": [root_id]}})
-            report["steps"].append({"step": "clear_root", "result": cleared})
-            # The frame is gone, so its id can only be reused, not referenced:
-            # top-level nodes go back to the page and take the frame's place.
-            inside = page_id
-        else:
-            inside = page_id
+        # Always build a new frame in the target page. Existing frames are
+        # never selected, moved or deleted; the offset applies to the frame
+        # this run creates.
+        inside = page_id
 
         record("build", run_script(CLI, [
             "build", *common, "--root-id", inside]))
@@ -1686,10 +1647,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                 raise RuntimeError(
                     f"text run styling failed: {style_result.get('failed')} command(s)")
 
-        # Children are rebuilt inside whatever frame now exists at that id, so
-        # their coordinates have to be the frame's, not the spec's. Writing them
-        # back keeps plan, asset placement and verify reading the same numbers
-        # the build used.
+        # Children were created inside the new frame at that id, so their
+        # coordinates have to be the frame's, not the spec's. Writing them back
+        # keeps plan, asset placement and verify reading the same numbers the
+        # build used.
         spec = child_relative_spec(spec, root_id, created)
         dump(workdir / "build-spec.json", spec)
         report["steps"].append({"step": "reposition_children",

@@ -31,4 +31,4 @@ Every run works in an explicit absolute directory outside `$HOME`, for example `
 | `layout-report.json` | root-space and parent-space position comparisons |
 | `verify.json` | measured render comparisons from the manual flow |
 | `verify-wiring.json` | measured render comparisons from the one-shot run |
-| `port-run.json` | one-shot final report: steps, warnings, timing, reused root id, geometry verdict and comparison numbers |
+| `port-run.json` | one-shot final report: steps, warnings, timing, new root id, geometry verdict and comparison numbers |

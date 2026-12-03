@@ -36,15 +36,14 @@ Useful flags:
 | Flag | Meaning |
 | --- | --- |
 | `--figcraft-page-id` | Target page id. Defaults to the current page from `inspect_document`. |
-| `--offset-x`, `--offset-y` | Page position of the ported frame. A rerun rebuilds the previous frame at this position. |
-| `--fresh-frame` | Build a new frame instead of rebuilding the previous run's frame. |
+| `--offset-x`, `--offset-y` | Page position of the new frame this run creates. Existing frames are never selected, moved or deleted. |
 | `--layout-refs` | Comma-separated Figma ref prefixes allowed to keep auto layout. Default: empty. |
 | `--page-id` | Skip the Figma page search when the owning page is already known. |
 | `--session-id` | Reuse a live Figma session; acquisition retries with a fresh session once if it fails. |
 | `--lookup-workers` | Parallel page lookups. Default: 8. Too many can hit the Figma seat's MCP limit. |
 | `--refresh-page-cache` | Ignore the cached page report. |
 
-Before touching FigCraft, the command writes `build-spec-original.json`, `layout-offset.json`, an initial `build-spec.json` and `figcraft-plan.json`. It then builds or rebuilds the frame, applies inline text-run styles, rewrites `build-spec.json` with the child coordinates actually used, and writes `asset-placement-ready.json` / `asset-execution-plan.json` before placing assets. It dry-runs and applies execution, exports, compares with the Figma reference, and fails unless the shape/position geometry gate passes. `port-run.json` records steps, warnings, timing, reused root id, geometry verdict and comparison numbers.
+Before touching FigCraft, the command writes `build-spec-original.json`, `layout-offset.json`, an initial `build-spec.json` and `figcraft-plan.json`. It then creates a new frame in the target page, applies inline text-run styles, rewrites `build-spec.json` with the child coordinates actually used, and writes `asset-placement-ready.json` / `asset-execution-plan.json` before placing assets. It dry-runs and applies execution, exports, compares with the Figma reference, and fails unless the shape/position geometry gate passes. `port-run.json` records steps, warnings, timing, the new root id, geometry verdict and comparison numbers.
 
 A failed asset that no emitted node references is a warning. A failed asset that **is** referenced is fatal. If `status: fail` appears, repair the helper or its test and rerun the single command. Do not hand-edit the generated JSON or patch the document manually. Partial runs live in [`docs/manual-flow.md`](docs/manual-flow.md); gates and repair live in [`docs/verification.md`](docs/verification.md).
 
@@ -206,7 +205,7 @@ There is no `scripts/vendor/` directory. All helpers are first-class files in `s
 | `geometry-validation.json` | shape and position verdict, including evidence source |
 | `figcraft-built.png` | exported result frame |
 | `verify-wiring.json` | measured comparison numbers |
-| `port-run.json` | final one-shot report: steps, warnings, timing, reused root id, geometry verdict and comparisons |
+| `port-run.json` | final one-shot report: steps, warnings, timing, new root id, geometry verdict and comparisons |
 
 ## Documentation
 

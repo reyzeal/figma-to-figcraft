@@ -214,6 +214,19 @@ class TestHelperScripts(unittest.TestCase):
         self.assertEqual(args.offset_x, 400.0)
         self.assertEqual(args.layout_refs, "")
 
+    def test_run_always_creates_new_frame_without_reuse(self) -> None:
+        source = (SCRIPTS / "figcraft_wiring.py").read_text(encoding="utf-8")
+        runner = source[source.index("def cmd_run("):]
+        self.assertIn("Always build a new frame", runner)
+        self.assertNotIn("reusable_root", runner)
+        self.assertNotIn("transform.moveTo", runner)
+        self.assertNotIn('"command": "edit.delete"', runner)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            figcraft.parser().parse_args([
+                "run", "--workdir", "/tmp/port", "--file-key", "KEY",
+                "--node-id", "1:2", "--fresh-frame",
+            ])
+
     def test_pixel_probe_helpers(self) -> None:
         self.assertEqual(pixel_probe.to_pixel(10, 20, 1024, 690, 1280), (8, 16))
         args = SimpleNamespace(threshold=120, nonwhite=253, delta=20, gray_low=170,
